@@ -1,0 +1,144 @@
+fn signed_test_receipt(r: &Receipt, key: &EcdsaP256PrivateKey) -> Option<Bytes>
+  intent "不一致の内容も試験鍵で正しく署名する"
+  requires none
+  ensures none
+  effects none
+{
+  let body = receipt_body(&r);
+  return Some(body.concat(&ecdsa_p256_sign(&key, &body).ok()?.to_der()));
+}
+
+fn receipt_test(key: &EcdsaP256PrivateKey) -> Option<Int>
+  intent "期限前の発行と期限後の差分返送、再送、宛先別照合を検査する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let mut a = open_store(Path.new(&"e"))?;
+  let mut b = open_store(Path.new(&"f"))?;
+  let mut c = open_store(Path.new(&"g"))?;
+  let mut d = open_store(Path.new(&"h"))?;
+  let mut log = List.new();
+  let mut report = sample();
+  report.recipients = destinations(3);
+  report.priority = "urgent";
+  let s = issue(report, None, &key, context(), &mut log)?;
+  let src = audit_context("sender", "site", 110, true);
+  let dst = audit_context("site", "sender", 111, true);
+  let late = audit_context("site", "sender", 200, true);
+  let back = audit_context("sender", "site", 201, true);
+  let site = delivery_scope("site", "region", "org", false);
+  let sender = delivery_scope("sender", "region", "org", false);
+  let relay = delivery_scope("other", "region", "org", true);
+  let auth = Some(authority("sender", "key", "region", "org", ecdsa_p256_public_key(&key)));
+  let signer = Some(authority("site", "k", "region", "org", ecdsa_p256_public_key(&key)));
+  if !publish(&mut a, &s, &src, &auth) {
+    return Some(1);
+  }
+  let initial = candidates(&mut a, &src, &site)?;
+  let seq = 1;
+  if initial.get(0)? != seq {
+    return Some(20);
+  }
+  let req = request_missing(&b, &offer(&mut a, seq, &src, &site)?)?;
+  let data = forward(&mut a, seq, &req, &src, &site)?;
+  if receive(&mut b, &data, &dst, &None, &site) || issue_receipt(&mut b, 1, &dst, &site, "k", &key).is_some() {
+    return Some(2);
+  }
+  if !recheck(&mut b, 1, &dst, &auth, &site) {
+    return Some(3);
+  }
+  let saved_seq = last_sequence(&b);
+  if issue_receipt(&mut b, saved_seq, &audit_context("site", "sender", 111, false), &site, "k", &key).is_some() {
+    return Some(4);
+  }
+  if issue_receipt(&mut b, saved_seq, &late, &site, "k", &key).is_some() {
+    return Some(5);
+  }
+  let hop = audit_context("other", "sender", 112, true);
+  if !receive(&mut d, &data, &hop, &auth, &relay) || issue_receipt(&mut d, 1, &hop, &relay, "k", &key).is_some() {
+    return Some(6);
+  }
+  if receipt_status(&a, seq, "sender", "site")? != "未確認" {
+    return Some(7);
+  }
+  let rid = issue_receipt(&mut b, saved_seq, &dst, &site, "k", &key)?;
+  if issue_receipt(&mut b, rid, &dst, &site, "k", &key).is_some() {
+    return Some(8);
+  }
+  let mut again = open_store(Path.new(&"f"))?;
+  let rows = candidates(&mut again, &late, &sender)?;
+  if rows.len() != 1 || rows.get(0)? != rid {
+    return Some(9);
+  }
+  let item = offer(&mut again, rid, &late, &sender)?;
+  let request = request_missing(&a, &item)?;
+  let wire = forward(&mut again, rid, &request, &late, &sender)?;
+  if !receive(&mut d, &wire, &audit_context("other", "site", 201, true), &signer, &relay) {
+    return Some(21);
+  }
+  if receipt_status(&d, 1, "sender", "site")? != "未確認" {
+    return Some(22);
+  }
+  let relayed = last_sequence(&d);
+  if forward(&mut d, relayed, &request, &audit_context("other", "sender", 202, true), &sender)? != wire {
+    return Some(23);
+  }
+  let mut r = read_receipt(&wire)?;
+  r.at = 112;
+  let tampered = receipt_body(&r).concat(&wire.slice(receipt_body(&r).byte_len(), wire.byte_len()).ok()?);
+  if receive(&mut a, &tampered, &back, &signer, &sender) {
+    return Some(10);
+  }
+  let mut wrong = read_receipt(&wire)?;
+  wrong.original = wrong.original.slice(0, 17).ok()?.concat(&sha256(&Bytes.new()));
+  if receive(&mut a, &signed_test_receipt(&wrong, &key)?, &back, &signer, &sender) {
+    return Some(11);
+  }
+  wrong.original = summary(&s);
+  wrong.recipient = "other";
+  let outside = Some(authority("other", "k", "region", "org", ecdsa_p256_public_key(&key)));
+  if receive(&mut a, &signed_test_receipt(&wrong, &key)?, &back, &outside, &sender) {
+    return Some(12);
+  }
+  if receipt_status(&a, seq, "sender", "site")? != "未確認" {
+    return Some(13);
+  }
+  if !receive(&mut a, &wire, &back, &signer, &sender) || request_missing(&a, &item).is_some() {
+    return Some(14);
+  }
+  if !receive(&mut a, &wire, &back, &signer, &sender) || !receive(&mut a, &signed_test_receipt(&r, &key)?, &back, &signer, &sender) {
+    return Some(15);
+  }
+  let device = delivery_scope("device", "region", "org", false);
+  let third = audit_context("device", "sender", 120, true);
+  if !receive(&mut c, &data, &third, &auth, &device) {
+    return Some(16);
+  }
+  let id = issue_receipt(&mut c, 1, &third, &device, "k", &key)?;
+  let other = Some(authority("device", "k", "region", "org", ecdsa_p256_public_key(&key)));
+  if !receive(&mut a, &stored_receipt(&c, id)?, &audit_context("sender", "device", 202, true), &other, &sender) {
+    return Some(17);
+  }
+  let restored = open_store(Path.new(&"e"))?;
+  if receipt_status(&restored, seq, "sender", "site")? != "受領済み" || receipt_status(&restored, seq, "sender", "device")? != "受領済み" || receipt_status(&restored, seq, "sender", "extra")? != "未確認" {
+    return Some(18);
+  }
+  if received_count(&restored, seq, "sender")? != 2 {
+    return Some(19);
+  }
+  return Some(0);
+}
+
+fn main() -> Int
+  intent "ダミー鍵で受領試験を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let dummy = "00000000000000000000000000000000".as_bytes();
+  return match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(dummy)) {
+    Err(_) => 90,
+    Ok(key) => receipt_test(&key).unwrap_or(99),
+  };
+}
