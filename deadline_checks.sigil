@@ -1,0 +1,76 @@
+fn deadline_test(key: &EcdsaP256PrivateKey) -> Option<Int>
+  intent "時刻同期、期限境界、優先順、不足分の転送と監査を二端末で確かめる"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let auth = Some(authority("sender", "key", "region", "org", ecdsa_p256_public_key(&key)));
+  let site = delivery_scope("site", "region", "org", false);
+  let before = audit_context("sender", "site", 199, true);
+  let exact = audit_context("sender", "site", 200, true);
+  let unknown = audit_context("sender", "site", 250, false);
+  let dst = audit_context("site", "sender", 199, true);
+  let mut a = open_store(Path.new(&"c"))?;
+  let mut b = open_store(Path.new(&"d"))?;
+  let mut log = List.new();
+  let mut i = 1;
+  while i <= 5 {
+    let mut report = sample();
+    if i == 1 { report.expires = 205; }
+    if i == 2 { report.priority = "urgent"; report.expires = 220; }
+    if i == 3 { report.priority = "urgent"; report.expires = 210; }
+    if i == 5 { report.expires = 198; }
+    let s = issue(report, None, &key, context(), &mut log)?;
+    if !publish(&mut a, &s, &before, &auth) { return Some(1); }
+    i = i + 1;
+  }
+  if history_status(&mut a, 3, &unknown, &site)? != "判定保留" { return Some(2); }
+  if current(&mut a, 3, &unknown, &site).is_some() || candidates(&mut a, &unknown, &site)?.len() != 0 { return Some(3); }
+  if current(&mut a, 4, &before, &site).is_none() { return Some(4); }
+  let order = candidates(&mut a, &before, &site)?;
+  if order.len() != 4 || order.get(0)? != 3 || order.get(1)? != 2 ||
+    order.get(2)? != 4 || order.get(3)? != 1 { return Some(5); }
+  let mut j = 0;
+  while j < order.len() {
+    let seq = order.get(j)?;
+    let item = offer(&mut a, seq, &before, &site)?;
+    let req = request_missing(&b, &item)?;
+    if forward(&mut a, seq, &req, &unknown, &site).is_some() { return Some(6); }
+    if seq == 4 {
+      if forward(&mut a, seq, &req, &exact, &site).is_some() { return Some(7); }
+    }
+    let wire = forward(&mut a, seq, &req, &before, &site)?;
+    if !receive(&mut b, &wire, &dst, &auth, &site) { return Some(8); }
+    if request_missing(&b, &item).is_some() || b.entries.get(j)? != item { return Some(9); }
+    j = j + 1;
+  }
+  let mut reopened = open_store(Path.new(&"c"))?;
+  if history_status(&mut reopened, 4, &exact, &site)? != "期限切れ" ||
+    history_status(&mut reopened, 3, &exact, &site)? != "有効" { return Some(10); }
+  if current(&mut reopened, 4, &exact, &site).is_some() ||
+    offer(&mut reopened, 4, &exact, &site).is_some() { return Some(11); }
+  if candidates(&mut reopened, &exact, &site)?.len() != 3 { return Some(12); }
+  let audit = fs.read_bytes(&slot(&reopened.root, 6), 66560).ok()?;
+  if audit.get(0)? != 6 || unpack(&audit)?.byte_len() != 0 { return Some(13); }
+  let mut changed = issue(sample(), None, &key, context(), &mut log)?;
+  changed.message.report.priority = "urgent";
+  if publish(&mut reopened, &changed, &before, &auth) { return Some(14); }
+  changed.message.report.priority = "normal";
+  changed.message.report.expires = 500;
+  if publish(&mut reopened, &changed, &before, &auth) { return Some(15); }
+  if candidates(&mut reopened, &exact, &site)?.len() != 3 { return Some(16); }
+  return Some(0);
+}
+
+fn main() -> Int
+  intent "ダミー鍵で同期試験を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let dummy = "00000000000000000000000000000000".as_bytes();
+  match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(dummy)) {
+    Err(_) => { return 90; }
+    Ok(key) => { return deadline_test(&key).unwrap_or(99); }
+  }
+}
