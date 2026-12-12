@@ -1,0 +1,125 @@
+
+fn context() -> Context
+  intent "試験端末の処理情報を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return audit_context("test", "test-peer", 110, false);
+}
+
+fn destinations(mode: Int) -> List<String>
+  intent "通常、置換、削除、追加、順序変更の宛先を作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut ids = List.new();
+  if mode == 4 {
+    ids.push("device");
+    ids.push("site");
+    return ids;
+  }
+  ids.push("site");
+  if mode == 1 { ids.push("other"); }
+  if mode != 1 && mode != 2 { ids.push("device"); }
+  if mode == 3 { ids.push("extra"); }
+  return ids;
+}
+
+fn sample() -> Report
+  intent "ダミーの報告を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return status("sender", "key", 100, Some(98), "地点", "水", "給水中",
+    "region", "org", destinations(0), "normal", 200);
+
+}
+
+fn exercise(key: &EcdsaP256PrivateKey, s: &mut Signed, log: &mut List<Event>) -> Int
+  intent "再送、訂正と全フィールドの改変検出を検査し、失敗箇所を返す"
+  requires none
+  ensures none
+  effects random
+{
+  let public_key = ecdsa_p256_public_key(&key);
+  if s.message.id.byte_len() != 16 { return 1; }
+  if !verify(&s, &public_key, context(), &mut log) { return 2; }
+  let id = message_id(&s);
+  match issue(sample(), Some(id), &key, context(), &mut log) {
+    None => { return 3; }
+    Some(new_report) => {
+      let mut correction = new_report;
+      if !verify(&correction, &public_key, context(), &mut log) { return 4; }
+      correction.message.original = Some(message_id(&correction));
+      if verify(&correction, &public_key, context(), &mut log) { return 34; }
+    }
+  }
+  if !verify(&s, &public_key, context(), &mut log) { return 5; }
+  if log.len() != 6 { return 6; }
+  match log.get(0) {
+    None => { return 7; }
+    Some(e) => {
+      if !e.success || e.sequence != 1 || !ct_eq(&e.digest, &sha256(&canonical(&s.message))) { return 8; }
+    }
+  }
+  let mut i = 0;
+  while i < 18 {
+    s.message.report = sample();
+    if i == 0 { s.message.report.version = 2; }
+    if i == 1 { s.message.report.kind = "other"; }
+    if i == 2 { s.message.report.sender = "other"; }
+    if i == 3 { s.message.report.key_id = "other"; }
+    if i == 4 { s.message.report.issued = 101; }
+    if i == 5 { s.message.report.observed = Some(99); }
+    if i == 6 { s.message.report.location = "other"; }
+    if i == 7 { s.message.report.category = "other"; }
+    if i == 8 { s.message.report.body = "other"; }
+    if i == 9 { s.message.report.region = "other"; }
+    if i == 10 { s.message.report.organization = "other"; }
+    if i == 11 { s.message.report.priority = "urgent"; }
+    if i == 12 { s.message.report.expires = 201; }
+    if i == 13 { s.message.report.recipients = destinations(1); }
+    if i == 14 { s.message.report.recipients = destinations(2); }
+    if i == 15 { s.message.report.recipients = destinations(3); }
+    if i == 16 { s.message.report.recipients = destinations(4); }
+    if i == 17 { s.message.report.observed = None; }
+    if verify(&s, &public_key, context(), &mut log) { return 10 + i; }
+    i = i + 1;
+  }
+  s.message.report = sample();
+  s.message.original = Some("0123456789abcdef".as_bytes());
+  if verify(&s, &public_key, context(), &mut log) { return 30; }
+  s.message.original = None;
+  s.message.id = "0123456789abcdef".as_bytes();
+  if verify(&s, &public_key, context(), &mut log) { return 31; }
+  match log.get(25) {
+    None => { return 32; }
+    Some(e) => { if e.success || e.sequence != 26 { return 33; } }
+  }
+  return 0;
+}
+
+fn main() -> Int
+  intent "試験専用のダミー鍵で発信する"
+  requires none
+  ensures none
+  effects random
+{
+  let dummy = "00000000000000000000000000000000".as_bytes();
+  let mut log = List.new();
+  match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(dummy)) {
+    Err(_) => { return 90; }
+    Ok(key) => {
+      match issue(sample(), None, &key, context(), &mut log) {
+        None => { return 91; }
+        Some(s) => {
+          let mut signed = s;
+          return exercise(&key, &mut signed, &mut log);
+        }
+      }
+    }
+  }
+}

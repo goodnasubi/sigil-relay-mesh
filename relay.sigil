@@ -1,0 +1,194 @@
+module relay
+  targets server
+  trust none
+
+// 時刻は UTC Unix 秒。observed が None なら観測日時不明。
+// recipients は発信時に確定した順序付き ID 列。中継履歴は別管理。
+pub struct Report {
+  version: Int,
+  kind: String,
+  sender: String,
+  key_id: String,
+  issued: Int,
+  observed: Option<Int>,
+  location: String,
+  category: String,
+  body: String,
+  region: String,
+  organization: String,
+  recipients: List<String>,
+  priority: String,
+  expires: Int,
+}
+
+pub struct Message {
+  id: Bytes,
+  report: Report,
+  original: Option<Bytes>,
+}
+
+pub struct Signed {
+  message: Message,
+  signature: EcdsaP256Signature,
+}
+
+pub struct Context {
+  actor: String,
+  peer: String,
+  at: Int,
+  trusted: Bool,
+}
+
+pub struct Event {
+  sequence: Int,
+  context: Context,
+  operation: String,
+  id: Bytes,
+  digest: Bytes,
+  success: Bool,
+  reason: String,
+}
+
+fn field(out: &mut Bytes, data: &Bytes)
+  intent "長さをバイト単位で先行させて境界を固定する"
+  requires none
+  ensures none
+  effects none
+{
+  out.push_u64_be(data.byte_len());
+  out.extend(&data);
+}
+
+pub fn canonical(m: &Message) -> Bytes
+  intent "発信・検証・監査で共通の署名対象を構成する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "sigil-relay/status".as_bytes();
+  out.push_u64_be(m.report.version);
+  field(&mut out, &m.report.kind.as_bytes());
+  field(&mut out, &m.id);
+  field(&mut out, &m.report.sender.as_bytes());
+  field(&mut out, &m.report.key_id.as_bytes());
+  out.push_u64_be(m.report.issued);
+  match m.report.observed {
+    None => {
+      out.push(0);
+    }
+    Some(t) => {
+      out.push(1);
+      out.push_u64_be(t + 0);
+    }
+  }
+  field(&mut out, &m.report.location.as_bytes());
+  field(&mut out, &m.report.category.as_bytes());
+  field(&mut out, &m.report.body.as_bytes());
+  field(&mut out, &m.report.region.as_bytes());
+  field(&mut out, &m.report.organization.as_bytes());
+  out.push_u64_be(m.report.recipients.len());
+  let mut i = 0;
+  while i < m.report.recipients.len() {
+    match m.report.recipients.get(i) {
+      Some(id) => {
+        field(&mut out, &id.as_bytes());
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  field(&mut out, &m.report.priority.as_bytes());
+  out.push_u64_be(m.report.expires);
+  match m.original {
+    None => {
+      out.push(0);
+    }
+    Some(id) => {
+      out.push(1);
+      field(&mut out, &id);
+    }
+  }
+  return out;
+}
+
+fn record(log: &mut List<Event>, context: Context, operation: String, id: &Bytes, digest: Bytes, success: Bool, reason: String)
+  intent "端末内の監査列に本文を含めず追記する"
+  requires none
+  ensures none
+  effects none
+{
+  let seq = log.len() + 1;
+  log.push(Event { sequence: seq, context: context, operation: operation, id: id.concat(&Bytes.new()), digest: digest, success: success, reason: reason });
+}
+
+pub fn issue(report: Report, original: Option<Bytes>, key: &EcdsaP256PrivateKey, context: Context, log: &mut List<Event>) -> Option<Signed>
+  intent "初報は None、訂正は元 ID を指定して新規発信する。再送には戻り値をそのまま使う"
+  requires none
+  ensures none
+  effects random
+{
+  match random.bytes(16) {
+    None => {
+      record(&mut log, context, "issue", &Bytes.new(), Bytes.new(), false, "random unavailable");
+      return None;
+    }
+    Some(id) => {
+      let m = Message { id: id, report: report, original: original };
+      let data = canonical(&m);
+      match ecdsa_p256_sign(&key, &data) {
+        Err(_) => {
+          record(&mut log, context, "issue", &m.id, sha256(&data), false, "sign failed");
+          return None;
+        }
+        Ok(sig) => {
+          record(&mut log, context, "issue", &m.id, sha256(&data), true, "signed");
+          return Some(Signed { message: m, signature: sig });
+        }
+      }
+    }
+  }
+}
+
+// 呼出側が発信主体 ID・鍵 ID に対応する信頼済み公開鍵を渡す。
+pub fn verify(s: &Signed, key: &EcdsaP256PublicKey, context: Context, log: &mut List<Event>) -> Bool
+  intent "受信内容から署名対象を再構成し、検証の成否を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let data = canonical(&s.message);
+  let valid = ecdsa_p256_verify(&key, &data, &s.signature);
+  if valid {
+    record(&mut log, context, "verify", &s.message.id, sha256(&data), true, "verified");
+  } else {
+    record(&mut log, context, "verify", &s.message.id, sha256(&data), false, "invalid signature");
+  }
+  return valid;
+}
+
+pub fn audit_context(actor: String, peer: String, at: Int, trusted: Bool) -> Context
+  intent "監査時点の処理主体・相手先・UTC 秒・時計の信頼状態をまとめる"
+  requires none
+  ensures none
+  effects none
+{
+  return Context { actor: actor, peer: peer, at: at, trusted: trusted };
+}
+
+pub fn status(sender: String, key_id: String, issued: Int, observed: Option<Int>, location: String, category: String, body: String, region: String, organization: String, recipients: List<String>, priority: String, expires: Int) -> Report
+  intent "発信時の宛先を所有する版 1 の状況報告を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Report { version: 1, kind: "status", sender: sender, key_id: key_id, issued: issued, observed: observed, location: location, category: category, body: body, region: region, organization: organization, recipients: recipients, priority: priority, expires: expires };
+}
+
+pub fn message_id(s: &Signed) -> Bytes
+  intent "原文を維持したまま訂正用に ID を複製する"
+  requires none
+  ensures none
+  effects none
+{
+  return s.message.id.concat(&Bytes.new());
+}
