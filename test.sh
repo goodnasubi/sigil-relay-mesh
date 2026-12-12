@@ -4,8 +4,8 @@ set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sigil check relay.sigil
-mkdir "$tmp/a" "$tmp/b"
-for suite in checks sync_checks; do
+mkdir "$tmp/a" "$tmp/b" "$tmp/c" "$tmp/d"
+for suite in checks sync_checks deadline_checks; do
   cat relay.sigil fixtures.sigil "$suite.sigil" > "$tmp/relay.sigil"
   (
     cd "$tmp"

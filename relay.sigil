@@ -396,7 +396,7 @@ pub fn open_store(root: Path) -> Option<Store>
           if row.slice(1, 50).ok()? != item { return None; }
           entries.push(item);
         } else {
-          if code < 2 || code > 5 { return None; }
+          if code < 2 || code > 6 { return None; }
           entries.push(Bytes.new());
         }
       }
@@ -628,13 +628,112 @@ fn saved(store: &Store, seq: Int, target: &DeliveryScope) -> Option<Bytes>
   return Some(data);
 }
 
-pub fn offer(store: &Store, seq: Int, peer: &DeliveryScope) -> Option<Bytes>
-  intent "接続ごとに連番 1 から順に呼び、開示可能な一覧項目だけを返す"
+fn deadline(store: &mut Store, s: &Signed, ctx: &Context) -> Option<String>
+  intent "時刻同期後は保存済みの判定を流用せず、署名対象の期限を再評価する"
   requires none
   ensures none
-  effects fs.read
+  effects fs
 {
-  let _ = saved(&store, seq, &peer)?;
+  let mut verdict = "有効";
+  if !ctx.trusted {
+    verdict = "判定保留";
+  } else {
+    if ctx.at >= s.message.report.expires { verdict = "期限切れ"; }
+  }
+  if !append_event(&mut store, &ctx, 6, summary(&s), verdict.clone(), &Bytes.new()) { return None; }
+  return Some(verdict);
+}
+
+pub fn history_status(store: &mut Store, seq: Int, ctx: &Context, target: &DeliveryScope) -> Option<String>
+  intent "閲覧可能な保存報告の履歴に有効・期限切れ・判定保留を表示する"
+  requires none
+  ensures none
+  effects fs
+{
+  let data = saved(&store, seq, &target)?;
+  return deadline(&mut store, &decode(&data)?, &ctx);
+}
+
+pub fn current(store: &mut Store, seq: Int, ctx: &Context, target: &DeliveryScope) -> Option<Bytes>
+  intent "現況には有効な原文だけを渡す"
+  requires none
+  ensures none
+  effects fs
+{
+  let data = saved(&store, seq, &target)?;
+  if deadline(&mut store, &decode(&data)?, &ctx)? != "有効" { return None; }
+  return Some(data);
+}
+
+struct Candidate {
+  seq: Int,
+  urgent: Bool,
+  expires: Int,
+}
+
+fn ordered(rows: &List<Candidate>, next: &Candidate) -> Option<List<Candidate>>
+  intent "緊急を先に、同順位なら期限昇順、同期限なら保存順に挿入する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = List.new();
+  let mut inserted = false;
+  let mut i = 0;
+  while i < rows.len() {
+    let row = rows.get(i)?;
+    if !inserted && ((next.urgent && !row.urgent) || (next.urgent == row.urgent && next.expires < row.expires)) {
+      out.push(Candidate { seq: next.seq, urgent: next.urgent, expires: next.expires });
+      inserted = true;
+    }
+    out.push(Candidate { seq: row.seq, urgent: row.urgent, expires: row.expires });
+    i = i + 1;
+  }
+  if !inserted { out.push(Candidate { seq: next.seq, urgent: next.urgent, expires: next.expires }); }
+  return Some(out);
+}
+
+pub fn candidates(store: &mut Store, ctx: &Context, peer: &DeliveryScope) -> Option<List<Int>>
+  intent "接続時点の保存連番を送信順に返す。時刻不明なら緊急も保留する"
+  requires none
+  ensures none
+  effects fs
+{
+  if !store.ready || ctx.peer != peer.node { return None; }
+  let end = last_sequence(&store);
+  let mut rows = List.new();
+  let mut seq = 1;
+  while seq <= end {
+    match saved(&store, seq, &peer) {
+      None => {}
+      Some(data) => {
+        let s = decode(&data)?;
+        if deadline(&mut store, &s, &ctx)? == "有効" {
+          let row = Candidate { seq: seq, urgent: s.message.report.priority == "urgent", expires: s.message.report.expires };
+          rows = ordered(&rows, &row)?;
+        }
+      }
+    }
+    seq = seq + 1;
+  }
+  let mut sequences = List.new();
+  let mut i = 0;
+  while i < rows.len() {
+    let row = rows.get(i)?;
+    sequences.push(row.seq);
+    i = i + 1;
+  }
+  return Some(sequences);
+}
+
+pub fn offer(store: &mut Store, seq: Int, ctx: &Context, peer: &DeliveryScope) -> Option<Bytes>
+  intent "候補順に呼び、不足分要求用の要約を開示直前に再判定する"
+  requires none
+  ensures none
+  effects fs
+{
+  if ctx.peer != peer.node { return None; }
+  let _ = current(&mut store, seq, &ctx, &peer)?;
   return Some(store.entries.get(seq - 1)?.concat(&Bytes.new()));
 }
 
@@ -656,7 +755,7 @@ pub fn forward(store: &mut Store, seq: Int, request: &Bytes, ctx: &Context, peer
   effects fs
 {
   if request.byte_len() != 49 || ctx.peer != peer.node { return None; }
-  let data = saved(&store, seq, &peer)?;
+  let data = current(&mut store, seq, &ctx, &peer)?;
   if store.entries.get(seq - 1)? != request { return None; }
   if !append_event(&mut store, &ctx, 5, request.concat(&Bytes.new()), "released for transfer", &Bytes.new()) { return None; }
   return Some(data);

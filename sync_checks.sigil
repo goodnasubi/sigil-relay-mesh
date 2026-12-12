@@ -7,6 +7,7 @@ fn sync_test(key: &EcdsaP256PrivateKey) -> Option<Int>
   let auth = Some(authority("sender", "key", "region", "org", ecdsa_p256_public_key(&key)));
   let src = audit_context("sender", "site", 110, true);
   let dst = audit_context("site", "sender", 111, false);
+  let synced = audit_context("site", "sender", 112, true);
   let site = delivery_scope("site", "region", "org", false);
   let outsider = delivery_scope("other", "region", "org", false);
   let mut a = open_store(Path.new(&"a"))?;
@@ -16,34 +17,34 @@ fn sync_test(key: &EcdsaP256PrivateKey) -> Option<Int>
   let second = issue(sample(), None, &key, context(), &mut log)?;
   if !publish(&mut a, &first, &src, &auth) { return Some(1); }
   if !publish(&mut a, &second, &src, &auth) { return Some(2); }
-  if offer(&a, 1, &outsider).is_some() { return Some(3); }
-  let item = offer(&a, 1, &site)?;
+  if offer(&mut a, 1, &src, &outsider).is_some() { return Some(3); }
+  let item = offer(&mut a, 1, &src, &site)?;
   let req = request_missing(&b, &item)?;
   let wire = forward(&mut a, 1, &req, &src, &site)?;
   if !receive(&mut b, &wire, &dst, &auth, &site) { return Some(4); }
   // 保存完了が届かないまま切断し、両端末を読み直す。
   let mut sender = open_store(Path.new(&"a"))?;
   let mut receiver = open_store(Path.new(&"b"))?;
-  if request_missing(&receiver, &offer(&sender, 1, &site)?).is_some() { return Some(5); }
+  if request_missing(&receiver, &offer(&mut sender, 1, &src, &site)?).is_some() { return Some(5); }
   if !receive(&mut receiver, &wire, &dst, &auth, &site) { return Some(6); }
-  if offer(&receiver, 2, &site).is_some() { return Some(7); }
-  let req2 = request_missing(&receiver, &offer(&sender, 2, &site)?)?;
+  if offer(&mut receiver, 2, &src, &site).is_some() { return Some(7); }
+  let req2 = request_missing(&receiver, &offer(&mut sender, 2, &src, &site)?)?;
   let wire2 = forward(&mut sender, 2, &req2, &src, &site)?;
   if !receive(&mut receiver, &wire2, &dst, &auth, &site) { return Some(8); }
-  if offer(&receiver, 3, &site)? != req2 { return Some(9); }
+  if offer(&mut receiver, 3, &src, &site)? != req2 { return Some(9); }
   let mut other = issue(sample(), None, &key, context(), &mut log)?;
   let clean = encode(&other);
   if receive(&mut receiver, &clean, &dst, &None, &site) { return Some(10); }
-  if offer(&receiver, 4, &site).is_some() { return Some(11); }
+  if offer(&mut receiver, 5, &src, &site).is_some() { return Some(11); }
   other.message.report.body = "modified";
   if receive(&mut receiver, &encode(&other), &dst, &auth, &site) { return Some(12); }
-  if offer(&receiver, 5, &site).is_some() { return Some(13); }
-  if !recheck(&mut receiver, 4, &dst, &auth, &site) { return Some(14); }
+  if offer(&mut receiver, 6, &src, &site).is_some() { return Some(13); }
+  if !recheck(&mut receiver, 5, &dst, &auth, &site) { return Some(14); }
   other.message.id = message_id(&first);
   other.signature = ecdsa_p256_sign(&key, &canonical(&other.message)).ok()?;
   if receive(&mut receiver, &encode(&other), &dst, &auth, &site) { return Some(15); }
-  if offer(&receiver, 7, &site).is_some() || offer(&receiver, 1, &site)? != item { return Some(16); }
-  if fs.read_bytes(&slot(&receiver.root, 7), 66560).ok()?.get(0)? != 3 { return Some(17); }
+  if offer(&mut receiver, 8, &src, &site).is_some() || offer(&mut receiver, 1, &src, &site)? != item { return Some(16); }
+  if fs.read_bytes(&slot(&receiver.root, 8), 66560).ok()?.get(0)? != 3 { return Some(17); }
   other.message.report.version = 2;
   if decode(&encode(&other)).is_some() { return Some(18); }
   other.message.report.version = 1;
@@ -60,18 +61,18 @@ fn sync_test(key: &EcdsaP256PrivateKey) -> Option<Int>
   if decode(&encode(&other)).is_some() || frame_length_ok(65537) { return Some(20); }
   // 逆方向は中継許可がある場合に限る。再検証済みの報告だけが不足している。
   let relay = delivery_scope("sender", "region", "org", true);
-  let back = request_missing(&sender, &offer(&receiver, 6, &relay)?)?;
+  let back = request_missing(&sender, &offer(&mut receiver, 7, &synced, &relay)?)?;
   let denied = delivery_scope("sender", "region", "org", false);
-  if forward(&mut receiver, 6, &back, &dst, &denied).is_some() { return Some(21); }
-  let reply = forward(&mut receiver, 6, &back, &dst, &relay)?;
+  if forward(&mut receiver, 7, &back, &synced, &denied).is_some() { return Some(21); }
+  let reply = forward(&mut receiver, 7, &back, &synced, &relay)?;
   if !receive(&mut sender, &reply, &src, &auth, &relay) { return Some(22); }
   if request_missing(&sender, &back).is_some() { return Some(23); }
   let wrong = Some(authority("other", "key", "region", "org", ecdsa_p256_public_key(&key)));
   if receive(&mut sender, &reply, &src, &wrong, &relay) { return Some(24); }
   if receive(&mut sender, &reply, &src, &auth, &denied) { return Some(25); }
-  let reopened = open_store(Path.new(&"a"))?;
-  if last_sequence(&reopened) != 7 || offer(&reopened, 6, &relay).is_some() ||
-    offer(&reopened, 7, &relay).is_some() { return Some(26); }
+  let mut reopened = open_store(Path.new(&"a"))?;
+  if last_sequence(&reopened) != 12 || offer(&mut reopened, 11, &synced, &relay).is_some() ||
+    offer(&mut reopened, 12, &synced, &relay).is_some() { return Some(26); }
   let mut unknown = Bytes.new();
   unknown.push(2);
   unknown.extend(&item.slice(1, 49).ok()?);
