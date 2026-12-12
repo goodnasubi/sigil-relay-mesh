@@ -1,10 +1,17 @@
 #!/bin/sh
 set -eu
-# 非公開フィールドの改変試験だけを同じモジュールに連結する。
+# 非公開フィールドも検査できるよう試験ごとに同じモジュールへ連結する。
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 sigil check relay.sigil
-cat relay.sigil checks.sigil > "$tmp/relay.sigil"
-cd "$tmp"
-sigil build relay.sigil main -o checks
-test "$(./checks)" = 0
+mkdir "$tmp/a" "$tmp/b"
+for suite in checks sync_checks; do
+  cat relay.sigil fixtures.sigil "$suite.sigil" > "$tmp/relay.sigil"
+  (
+    cd "$tmp"
+    sigil build relay.sigil main -o "$suite"
+    result=$("./$suite")
+    echo "$suite = $result"
+    test "$result" = 0
+  )
+done

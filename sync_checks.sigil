@@ -1,0 +1,94 @@
+fn sync_test(key: &EcdsaP256PrivateKey) -> Option<Int>
+  intent "切断前後の二端末と権限・入力上限を検査する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let auth = Some(authority("sender", "key", "region", "org", ecdsa_p256_public_key(&key)));
+  let src = audit_context("sender", "site", 110, true);
+  let dst = audit_context("site", "sender", 111, false);
+  let site = delivery_scope("site", "region", "org", false);
+  let outsider = delivery_scope("other", "region", "org", false);
+  let mut a = open_store(Path.new(&"a"))?;
+  let mut b = open_store(Path.new(&"b"))?;
+  let mut log = List.new();
+  let first = issue(sample(), None, &key, context(), &mut log)?;
+  let second = issue(sample(), None, &key, context(), &mut log)?;
+  if !publish(&mut a, &first, &src, &auth) { return Some(1); }
+  if !publish(&mut a, &second, &src, &auth) { return Some(2); }
+  if offer(&a, 1, &outsider).is_some() { return Some(3); }
+  let item = offer(&a, 1, &site)?;
+  let req = request_missing(&b, &item)?;
+  let wire = forward(&mut a, 1, &req, &src, &site)?;
+  if !receive(&mut b, &wire, &dst, &auth, &site) { return Some(4); }
+  // 保存完了が届かないまま切断し、両端末を読み直す。
+  let mut sender = open_store(Path.new(&"a"))?;
+  let mut receiver = open_store(Path.new(&"b"))?;
+  if request_missing(&receiver, &offer(&sender, 1, &site)?).is_some() { return Some(5); }
+  if !receive(&mut receiver, &wire, &dst, &auth, &site) { return Some(6); }
+  if offer(&receiver, 2, &site).is_some() { return Some(7); }
+  let req2 = request_missing(&receiver, &offer(&sender, 2, &site)?)?;
+  let wire2 = forward(&mut sender, 2, &req2, &src, &site)?;
+  if !receive(&mut receiver, &wire2, &dst, &auth, &site) { return Some(8); }
+  if offer(&receiver, 3, &site)? != req2 { return Some(9); }
+  let mut other = issue(sample(), None, &key, context(), &mut log)?;
+  let clean = encode(&other);
+  if receive(&mut receiver, &clean, &dst, &None, &site) { return Some(10); }
+  if offer(&receiver, 4, &site).is_some() { return Some(11); }
+  other.message.report.body = "modified";
+  if receive(&mut receiver, &encode(&other), &dst, &auth, &site) { return Some(12); }
+  if offer(&receiver, 5, &site).is_some() { return Some(13); }
+  if !recheck(&mut receiver, 4, &dst, &auth, &site) { return Some(14); }
+  other.message.id = message_id(&first);
+  other.signature = ecdsa_p256_sign(&key, &canonical(&other.message)).ok()?;
+  if receive(&mut receiver, &encode(&other), &dst, &auth, &site) { return Some(15); }
+  if offer(&receiver, 7, &site).is_some() || offer(&receiver, 1, &site)? != item { return Some(16); }
+  if fs.read_bytes(&slot(&receiver.root, 7), 66560).ok()?.get(0)? != 3 { return Some(17); }
+  other.message.report.version = 2;
+  if decode(&encode(&other)).is_some() { return Some(18); }
+  other.message.report.version = 1;
+  let mut i = 0;
+  while i < 127 {
+    other.message.report.recipients.push("x");
+    i = i + 1;
+  }
+  if decode(&encode(&other)).is_some() { return Some(19); }
+  other.message.report.recipients = destinations(0);
+  let mut body = Bytes.new();
+  while body.byte_len() < 16385 { body.push(97); }
+  other.message.report.body = body.to_string_utf8().ok()?;
+  if decode(&encode(&other)).is_some() || frame_length_ok(65537) { return Some(20); }
+  // 逆方向は中継許可がある場合に限る。再検証済みの報告だけが不足している。
+  let relay = delivery_scope("sender", "region", "org", true);
+  let back = request_missing(&sender, &offer(&receiver, 6, &relay)?)?;
+  let denied = delivery_scope("sender", "region", "org", false);
+  if forward(&mut receiver, 6, &back, &dst, &denied).is_some() { return Some(21); }
+  let reply = forward(&mut receiver, 6, &back, &dst, &relay)?;
+  if !receive(&mut sender, &reply, &src, &auth, &relay) { return Some(22); }
+  if request_missing(&sender, &back).is_some() { return Some(23); }
+  let wrong = Some(authority("other", "key", "region", "org", ecdsa_p256_public_key(&key)));
+  if receive(&mut sender, &reply, &src, &wrong, &relay) { return Some(24); }
+  if receive(&mut sender, &reply, &src, &auth, &denied) { return Some(25); }
+  let reopened = open_store(Path.new(&"a"))?;
+  if last_sequence(&reopened) != 7 || offer(&reopened, 6, &relay).is_some() ||
+    offer(&reopened, 7, &relay).is_some() { return Some(26); }
+  let mut unknown = Bytes.new();
+  unknown.push(2);
+  unknown.extend(&item.slice(1, 49).ok()?);
+  if request_missing(&reopened, &unknown).is_some() { return Some(27); }
+  if decode(&wire.slice(0, wire.byte_len() - 1).ok()?).is_some() { return Some(28); }
+  return Some(0);
+}
+
+fn main() -> Int
+  intent "ダミー鍵で同期試験を行う"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let dummy = "00000000000000000000000000000000".as_bytes();
+  match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(dummy)) {
+    Err(_) => { return 90; }
+    Ok(key) => { return sync_test(&key).unwrap_or(99); }
+  }
+}
