@@ -150,6 +150,15 @@ pub fn issue(report: Report, original: Option<Bytes>, key: &EcdsaP256PrivateKey,
 }
 
 // 呼出側が発信主体 ID・鍵 ID に対応する信頼済み公開鍵を渡す。
+fn valid_signature(s: &Signed, key: &EcdsaP256PublicKey, data: &Bytes) -> Bool
+  intent "発信時と同じ署名対象に対して公開鍵で検証する"
+  requires none
+  ensures none
+  effects none
+{
+  return ecdsa_p256_verify(&key, &data, &s.signature);
+}
+
 pub fn verify(s: &Signed, key: &EcdsaP256PublicKey, context: Context, log: &mut List<Event>) -> Bool
   intent "受信内容から署名対象を再構成し、検証の成否を記録する"
   requires none
@@ -157,7 +166,7 @@ pub fn verify(s: &Signed, key: &EcdsaP256PublicKey, context: Context, log: &mut 
   effects none
 {
   let data = canonical(&s.message);
-  let valid = ecdsa_p256_verify(&key, &data, &s.signature);
+  let valid = valid_signature(&s, &key, &data);
   if valid {
     record(&mut log, context, "verify", &s.message.id, sha256(&data), true, "verified");
   } else {
@@ -191,4 +200,480 @@ pub fn message_id(s: &Signed) -> Bytes
   effects none
 {
   return s.message.id.concat(&Bytes.new());
+}
+
+// 通信層はフレーム長を確保前に検査する。署名対象の直後に DER を置く。
+pub fn frame_length_ok(n: Int) -> Bool
+  intent "一件の最大長を 64 KiB に制限する"
+  requires none
+  ensures none
+  effects none
+{
+  return n > 0 && n <= 65536;
+}
+
+pub fn encode(s: &Signed) -> Bytes
+  intent "保存と転送に同じ署名付き表現を使う"
+  requires none
+  ensures none
+  effects none
+{
+  return canonical(&s.message).concat(&s.signature.to_der());
+}
+
+struct Reader {
+  data: Bytes,
+  pos: Int,
+}
+
+fn number(r: &mut Reader) -> Option<Int>
+  intent "符号付き時刻も含めてビット列を復元する"
+  requires none
+  ensures none
+  effects none
+{
+  let hi = r.data.read_u32_be(r.pos)?;
+  let lo = r.data.read_u32_be(r.pos + 4)?;
+  r.pos = r.pos + 8;
+  return Some((hi << 32) | lo);
+}
+
+fn part(r: &mut Reader, limit: Int) -> Option<Bytes>
+  intent "切り出す前に長さを検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let n = number(&mut r)?;
+  if n < 0 || n > limit { return None; }
+  let b = r.data.slice(r.pos, r.pos + n).ok()?;
+  r.pos = r.pos + n;
+  return Some(b);
+}
+
+fn label(r: &mut Reader) -> Option<String>
+  intent "識別子などを UTF-8 256 バイト以内に制限する"
+  requires none
+  ensures none
+  effects none
+{
+  return part(&mut r, 256)?.to_string_utf8().ok();
+}
+
+fn flag(r: &mut Reader) -> Option<Bool>
+  intent "省略可能フィールドのタグを読む"
+  requires none
+  ensures none
+  effects none
+{
+  let tag = r.data.get(r.pos)?;
+  r.pos = r.pos + 1;
+  if tag > 1 { return None; }
+  return Some(tag == 1);
+}
+
+fn decode(data: &Bytes) -> Option<Signed>
+  intent "版と各フィールドの上限を確認し余分なデータも拒否する"
+  requires none
+  ensures none
+  effects none
+{
+  if !frame_length_ok(data.byte_len()) { return None; }
+  let prefix = "sigil-relay/status".as_bytes();
+  if data.slice(0, prefix.byte_len()).ok()? != prefix { return None; }
+  let mut r = Reader { data: data.concat(&Bytes.new()), pos: prefix.byte_len() };
+  if number(&mut r)? != 1 || label(&mut r)? != "status" { return None; }
+  let id = part(&mut r, 16)?;
+  if id.byte_len() != 16 { return None; }
+  let sender = label(&mut r)?;
+  let kid = label(&mut r)?;
+  let issued = number(&mut r)?;
+  let mut observed = None;
+  if flag(&mut r)? { observed = Some(number(&mut r)?); }
+  let location = label(&mut r)?;
+  let category = label(&mut r)?;
+  let body = part(&mut r, 16384)?.to_string_utf8().ok()?;
+  let region = label(&mut r)?;
+  let org = label(&mut r)?;
+  let n = number(&mut r)?;
+  if n < 1 || n > 128 { return None; }
+  let mut ids = List.new();
+  let mut i = 0;
+  while i < n {
+    ids.push(label(&mut r)?);
+    i = i + 1;
+  }
+  let priority = label(&mut r)?;
+  let expires = number(&mut r)?;
+  let mut original = None;
+  if flag(&mut r)? {
+    let previous = part(&mut r, 16)?;
+    if previous.byte_len() != 16 { return None; }
+    original = Some(previous);
+  }
+  if data.byte_len() - r.pos > 72 { return None; }
+  let der = data.slice(r.pos, data.byte_len()).ok()?;
+  let sig = EcdsaP256Signature.from_der(&der).ok()?;
+  let report = status(sender, kid, issued, observed, location, category, body, region, org, ids, priority, expires);
+  return Some(Signed { message: Message { id: id, report: report, original: original }, signature: sig });
+}
+
+// 一ディレクトリ一書込者。通常登録だけを一覧に載せる。
+// ファイル先頭は操作コード、版付き一覧項目、連番、日時、時計信頼、主体、相手、理由、記録。
+pub struct Store {
+  root: Path,
+  entries: List<Bytes>,
+  ready: Bool,
+}
+
+fn slot(root: &Path, seq: Int) -> Path
+  intent "固定桁の連番をファイル名にする"
+  requires none
+  ensures none
+  effects none
+{
+  let mut digits = Bytes.new();
+  let mut n = seq;
+  let mut i = 0;
+  while i < 19 {
+    digits.push(48 + n % 10);
+    n = n / 10;
+    i = i + 1;
+  }
+  return root.join(&digits.to_string_utf8().unwrap_or(""));
+}
+
+fn summary(s: &Signed) -> Bytes
+  intent "一覧と要求は版 1、ID 16 バイト、SHA-256 32 バイト"
+  requires none
+  ensures none
+  effects none
+{
+  let mut item = Bytes.new();
+  item.push(1);
+  item.extend(&s.message.id);
+  item.extend(&sha256(&canonical(&s.message)));
+  return item;
+}
+
+fn unpack(row: &Bytes) -> Option<Bytes>
+  intent "監査情報の後ろから保存した原文を取り出す"
+  requires none
+  ensures none
+  effects none
+{
+  let mut r = Reader { data: row.concat(&Bytes.new()), pos: 67 };
+  let _ = label(&mut r)?;
+  let _ = label(&mut r)?;
+  let _ = label(&mut r)?;
+  return row.slice(r.pos, row.byte_len()).ok();
+}
+
+pub fn open_store(root: Path) -> Option<Store>
+  intent "確定した連番から索引を復元し、読み取り失敗時は起動を止める"
+  requires none
+  ensures none
+  effects fs
+{
+  let dir = fs.open_dir(&root).ok()?;
+  dir.sync().ok()?;
+  dir.close().ok()?;
+  let mut entries = List.new();
+  let mut seq = 1;
+  while true {
+    match fs.read_bytes(&slot(&root, seq), 66560) {
+      Err(e) => {
+        match e {
+          BinaryIoError.Io(IoError.NotFound(_)) => { return Some(Store { root: root, entries: entries, ready: true }); }
+          _ => { return None; }
+        }
+      }
+      Ok(row) => {
+        let code = row.get(0)?;
+        let payload = unpack(&row)?;
+        if code == 1 {
+          let item = summary(&decode(&payload)?);
+          if row.slice(1, 50).ok()? != item { return None; }
+          entries.push(item);
+        } else {
+          if code < 2 || code > 5 { return None; }
+          entries.push(Bytes.new());
+        }
+      }
+    }
+    seq = seq + 1;
+  }
+  return None;
+}
+
+fn persist(root: &Path, seq: Int, row: &Bytes) -> Option<Bool>
+  intent "一時ファイルと親ディレクトリを同期してから成功を返す"
+  requires none
+  ensures none
+  effects fs
+{
+  // 既存の確定記録を置換しない。前回の未確定ファイルだけを再利用する。
+  match fs.read_bytes(&slot(&root, seq), 66560) {
+    Err(e) => {
+      match e {
+        BinaryIoError.Io(IoError.NotFound(_)) => {}
+        _ => { return None; }
+      }
+    }
+    Ok(_) => { return None; }
+  }
+  let tmp = root.join(&"pending");
+  let options = fs.open_options().write(true).create(true).truncate(true);
+  let file = options.open(&tmp).ok()?;
+  file.write_all_at(&row, 0).ok()?;
+  file.sync_all().ok()?;
+  file.close().ok()?;
+  fs.rename(&tmp, &slot(&root, seq)).ok()?;
+  let dir = fs.open_dir(&root).ok()?;
+  dir.sync().ok()?;
+  dir.close().ok()?;
+  return Some(true);
+}
+
+// 1 保存、2 重複、3 競合隔離、4 検証隔離、5 転送。
+// 不確定な書込後は再オープンするまで処理を止める。
+fn append_event(store: &mut Store, ctx: &Context, code: Int, item: Bytes, reason: String, payload: &Bytes) -> Bool
+  intent "本文は保存または隔離対象として一度だけ格納する"
+  requires none
+  ensures none
+  effects fs
+{
+  if !store.ready || ctx.actor.as_bytes().byte_len() > 256 || ctx.peer.as_bytes().byte_len() > 256 { return false; }
+  let seq = store.entries.len() + 1;
+  let mut row = Bytes.new();
+  row.push(code);
+  row.extend(&item);
+  row.push_u64_be(seq);
+  row.push_u64_be(ctx.at);
+  if ctx.trusted { row.push(1); } else { row.push(0); }
+  field(&mut row, &ctx.actor.as_bytes());
+  field(&mut row, &ctx.peer.as_bytes());
+  field(&mut row, &reason.as_bytes());
+  row.extend(&payload);
+  store.ready = false;
+  if !persist(&store.root, seq, &row).unwrap_or(false) { return false; }
+  if code == 1 { store.entries.push(item); } else { store.entries.push(Bytes.new()); }
+  store.ready = true;
+  return true;
+}
+
+// 信頼済み設定から作る。受信データから付与しない。
+pub struct DeliveryScope {
+  node: String,
+  region: String,
+  organization: String,
+  relay_allowed: Bool,
+}
+
+pub fn delivery_scope(node: String, region: String, organization: String, relay_allowed: Bool) -> DeliveryScope
+  intent "認証済み端末の受領範囲と中継権限を設定する"
+  requires none
+  ensures none
+  effects none
+{
+  return DeliveryScope { node: node, region: region, organization: organization, relay_allowed: relay_allowed };
+}
+
+fn allowed(s: &Signed, target: &DeliveryScope) -> Bool
+  intent "地域と組織を限定し、明示宛先か許可済み中継先だけに開示する"
+  requires none
+  ensures none
+  effects none
+{
+  if s.message.report.region != target.region || s.message.report.organization != target.organization { return false; }
+  if target.relay_allowed { return true; }
+  let mut i = 0;
+  while i < s.message.report.recipients.len() {
+    match s.message.report.recipients.get(i) {
+      Some(id) => { if id == target.node { return true; } }
+      None => { return false; }
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+pub struct Authority {
+  sender: String,
+  kid: String,
+  region: String,
+  organization: String,
+  key: EcdsaP256PublicKey,
+}
+
+pub fn authority(sender: String, kid: String, region: String, organization: String, key: EcdsaP256PublicKey) -> Authority
+  intent "信頼済み公開鍵と発信権限を結び付ける"
+  requires none
+  ensures none
+  effects none
+{
+  return Authority { sender: sender, kid: kid, region: region, organization: organization, key: key };
+}
+
+fn check_origin(s: &Signed, auth: &Option<Authority>) -> String
+  intent "検証材料の不足と権限・署名の不一致を区別する"
+  requires none
+  ensures none
+  effects none
+{
+  match auth {
+    None => { return "missing authority"; }
+    Some(a) => {
+      if s.message.report.sender != a.sender || s.message.report.key_id != a.kid ||
+        s.message.report.region != a.region || s.message.report.organization != a.organization { return "unauthorized"; }
+      let data = canonical(&s.message);
+      if !valid_signature(&s, &a.key, &data) { return "invalid signature"; }
+      return "verified";
+    }
+  }
+}
+
+fn lookup(store: &Store, item: &Bytes) -> Int
+  intent "未知なら 0、同一なら 1、同じ ID の別内容なら 2"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  let id = item.slice(1, 17).unwrap_or(Bytes.new());
+  while i < store.entries.len() {
+    match store.entries.get(i) {
+      Some(entry) => {
+        if entry == item { return 1; }
+        if entry.slice(1, 17).unwrap_or(Bytes.new()) == id { return 2; }
+      }
+      None => {}
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn register(store: &mut Store, data: &Bytes, ctx: &Context, auth: &Option<Authority>, target: &DeliveryScope, local: Bool) -> Bool
+  intent "検証済みの永続化または同一内容の再確認だけを成功とする"
+  requires none
+  ensures none
+  effects fs
+{
+  match decode(&data) {
+    None => { return false; }
+    Some(s) => {
+      let item = summary(&s);
+      let mut reason = check_origin(&s, &auth);
+      if local {
+        if ctx.actor != s.message.report.sender { reason = "not issuer"; }
+      } else {
+        if ctx.actor != target.node || !allowed(&s, &target) { reason = "outside scope"; }
+      }
+      let found = lookup(&store, &item);
+      if found == 2 {
+        let _ = append_event(&mut store, &ctx, 3, item, reason, &data);
+        return false;
+      }
+      if reason != "verified" {
+        let _ = append_event(&mut store, &ctx, 4, item, reason, &data);
+        return false;
+      }
+      if found == 1 { return append_event(&mut store, &ctx, 2, item, "verified duplicate", &Bytes.new()); }
+      return append_event(&mut store, &ctx, 1, item, "verified stored", &data);
+    }
+  }
+}
+
+pub fn publish(store: &mut Store, s: &Signed, ctx: &Context, auth: &Option<Authority>) -> Bool
+  intent "自端末が署名した発信記録を転送候補にする前に保存する"
+  requires none
+  ensures none
+  effects fs
+{
+  return register(&mut store, &encode(&s), &ctx, &auth, &delivery_scope("", "", "", false), true);
+}
+
+pub fn receive(store: &mut Store, data: &Bytes, ctx: &Context, auth: &Option<Authority>, target: &DeliveryScope) -> Bool
+  intent "保存完了を返す。失敗または隔離時には確認を返さない"
+  requires none
+  ensures none
+  effects fs
+{
+  return register(&mut store, &data, &ctx, &auth, &target, false);
+}
+
+pub fn last_sequence(store: &Store) -> Int
+  intent "接続開始時に両側で走査する上限を固定する"
+  requires none
+  ensures none
+  effects none
+{
+  return store.entries.len();
+}
+
+fn saved(store: &Store, seq: Int, target: &DeliveryScope) -> Option<Bytes>
+  intent "通常登録の原文だけを許可範囲で読み出す"
+  requires none
+  ensures none
+  effects fs.read
+{
+  if !store.ready || seq < 1 || seq > store.entries.len() { return None; }
+  let entry = store.entries.get(seq - 1)?;
+  if entry.byte_len() != 49 { return None; }
+  let row = fs.read_bytes(&slot(&store.root, seq), 66560).ok()?;
+  let data = unpack(&row)?;
+  let s = decode(&data)?;
+  if summary(&s) != entry || !allowed(&s, &target) { return None; }
+  return Some(data);
+}
+
+pub fn offer(store: &Store, seq: Int, peer: &DeliveryScope) -> Option<Bytes>
+  intent "接続ごとに連番 1 から順に呼び、開示可能な一覧項目だけを返す"
+  requires none
+  ensures none
+  effects fs.read
+{
+  let _ = saved(&store, seq, &peer)?;
+  return Some(store.entries.get(seq - 1)?.concat(&Bytes.new()));
+}
+
+pub fn request_missing(store: &Store, item: &Bytes) -> Option<Bytes>
+  intent "同じ内容が保存済みなら要求せず、異なる内容は競合判定のため要求する"
+  requires none
+  ensures none
+  effects none
+{
+  if !store.ready || item.byte_len() != 49 || item.get(0)? != 1 { return None; }
+  if lookup(&store, &item) == 1 { return None; }
+  return Some(item.concat(&Bytes.new()));
+}
+
+pub fn forward(store: &mut Store, seq: Int, request: &Bytes, ctx: &Context, peer: &DeliveryScope) -> Option<Bytes>
+  intent "要求と認証済み相手を再照合し、転送に渡した記録を残す"
+  requires none
+  ensures none
+  effects fs
+{
+  if request.byte_len() != 49 || ctx.peer != peer.node { return None; }
+  let data = saved(&store, seq, &peer)?;
+  if store.entries.get(seq - 1)? != request { return None; }
+  if !append_event(&mut store, &ctx, 5, request.concat(&Bytes.new()), "released for transfer", &Bytes.new()) { return None; }
+  return Some(data);
+}
+
+pub fn recheck(store: &mut Store, seq: Int, ctx: &Context, auth: &Option<Authority>, target: &DeliveryScope) -> Bool
+  intent "隔離された原文を通常受信と同じ条件で再検証する"
+  requires none
+  ensures none
+  effects fs
+{
+  if seq < 1 || seq > store.entries.len() { return false; }
+  match fs.read_bytes(&slot(&store.root, seq), 66560) {
+    Err(_) => { return false; }
+    Ok(row) => {
+      if row.get(0).unwrap_or(0) != 4 { return false; }
+      return receive(&mut store, &unpack(&row).unwrap_or(Bytes.new()), &ctx, &auth, &target);
+    }
+  }
 }
