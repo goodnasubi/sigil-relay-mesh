@@ -13,7 +13,7 @@ fn base(key: EcdsaP256PublicKey) -> Grant
   ensures none
   effects none
 {
-  return grant("anchor", 7, "sender", "key", key, "issue", "region", "org", 100, 200);
+  return grant("anchor", "grant-1", 7, "sender", "key", key, "issue", "region", "org", 100, 200);
 }
 
 fn adopted(s: &SignedGrant, anchor_key: &EcdsaP256PublicKey, role: &String, at: Int, clock_ok: Bool, log: &mut List<Event>) -> Bool
@@ -62,24 +62,27 @@ fn exercise(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subject: 
         Some(_) => { return 11; }
       }
       let mut i = 0;
-      while i < 10 {
+      while i < 12 {
         s.grant = base(subject_pub.clone());
         if i == 0 { s.grant.version = 2; }
         if i == 1 { s.grant.anchor = "other-anchor"; }
-        if i == 2 { s.grant.sequence = 8; }
-        if i == 3 { s.grant.sender = "other"; }
-        if i == 4 { s.grant.kid = "other"; }
-        if i == 5 { s.grant.key = other_pub.clone(); }
-        if i == 6 { s.grant.role = "relay"; }
-        if i == 7 { s.grant.region = "other"; }
-        if i == 8 { s.grant.organization = "other"; }
-        if i == 9 { s.grant.not_after = 201; }
+        if i == 2 { s.grant.id = "grant-2"; }
+        if i == 3 { s.grant.sequence = 8; }
+        if i == 4 { s.grant.sender = "other"; }
+        if i == 5 { s.grant.kid = "other"; }
+        if i == 6 { s.grant.key = other_pub.clone(); }
+        if i == 7 { s.grant.role = "relay"; }
+        if i == 8 { s.grant.region = "other"; }
+        if i == 9 { s.grant.organization = "other"; }
+        if i == 10 { s.grant.not_before = 90; }
+        if i == 11 { s.grant.not_after = 201; }
+        if ecdsa_p256_verify(&anchor_pub, &grant_canonical(&s.grant), &s.signature) { return 50 + i; }
         if adopted(&s, &anchor_pub, &s.grant.role.clone(), 150, true, &mut log) { return 20 + i; }
         i = i + 1;
       }
     }
   }
-  if log.len() != 20 { return 40; }
+  if log.len() != 22 { return 40; }
   match log.get(0) {
     None => { return 41; }
     Some(e) => { if !e.success || e.operation != "grant_issue" || e.sequence != 1 { return 42; } }

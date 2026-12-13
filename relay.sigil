@@ -525,6 +525,7 @@ pub fn authority(sender: String, kid: String, region: String, organization: Stri
 pub struct Grant {
   version: Int,
   anchor: String,
+  id: String,
   sequence: Int,
   sender: String,
   kid: String,
@@ -541,13 +542,13 @@ pub struct SignedGrant {
   signature: EcdsaP256Signature,
 }
 
-pub fn grant(anchor: String, sequence: Int, sender: String, kid: String, key: EcdsaP256PublicKey, role: String, region: String, organization: String, not_before: Int, not_after: Int) -> Grant
+pub fn grant(anchor: String, id: String, sequence: Int, sender: String, kid: String, key: EcdsaP256PublicKey, role: String, region: String, organization: String, not_before: Int, not_after: Int) -> Grant
   intent "版 1 の権限配布物を作る"
   requires none
   ensures none
   effects none
 {
-  return Grant { version: 1, anchor: anchor, sequence: sequence, sender: sender, kid: kid, key: key, role: role, region: region, organization: organization, not_before: not_before, not_after: not_after };
+  return Grant { version: 1, anchor: anchor, id: id, sequence: sequence, sender: sender, kid: kid, key: key, role: role, region: region, organization: organization, not_before: not_before, not_after: not_after };
 }
 
 pub fn grant_canonical(g: &Grant) -> Bytes
@@ -559,6 +560,7 @@ pub fn grant_canonical(g: &Grant) -> Bytes
   let mut out = "sigil-relay/grant".as_bytes();
   out.push_u64_be(g.version);
   field(&mut out, &g.anchor.as_bytes());
+  field(&mut out, &g.id.as_bytes());
   out.push_u64_be(g.sequence);
   field(&mut out, &g.sender.as_bytes());
   field(&mut out, &g.kid.as_bytes());
