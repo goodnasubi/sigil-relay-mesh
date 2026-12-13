@@ -1,0 +1,126 @@
+fn trusted(at: Int) -> Context
+  intent "時計を信頼できる試験端末の処理情報を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return audit_context("test", "test-peer", at, true);
+}
+
+fn base(key: EcdsaP256PublicKey) -> Grant
+  intent "試験用の権限配布物を作る（有効期間は 100 以上 200 未満）"
+  requires none
+  ensures none
+  effects none
+{
+  return grant("anchor", 7, "sender", "key", key, "issue", "region", "org", 100, 200);
+}
+
+fn adopted(s: &SignedGrant, anchor_key: &EcdsaP256PublicKey, role: &String, at: Int, clock_ok: Bool, log: &mut List<Event>) -> Bool
+  intent "指定の役割・時刻で採用できるかを返す"
+  requires none
+  ensures none
+  effects none
+{
+  let ctx = audit_context("test", "test-peer", at, clock_ok);
+  match authority_from_grant(&s, "anchor", &anchor_key, role.clone(), ctx, &mut log) {
+    None => { return false; }
+    Some(_) => { return true; }
+  }
+}
+
+fn exercise(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subject: &EcdsaP256PrivateKey, log: &mut List<Event>) -> Int
+  intent "署名・全項目の改変・役割・期間境界・時計の信頼・別の起点鍵を検査し、失敗箇所を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let anchor_pub = ecdsa_p256_public_key(&anchor);
+  let other_pub = ecdsa_p256_public_key(&other);
+  let subject_pub = ecdsa_p256_public_key(&subject);
+  let issue_role = "issue";
+  let relay_role = "relay";
+  match issue_grant(base(subject_pub.clone()), &anchor, trusted(100), &mut log) {
+    None => { return 1; }
+    Some(signed) => {
+      let mut s = signed;
+      match authority_from_grant(&s, "anchor", &anchor_pub, "issue", trusted(150), &mut log) {
+        None => { return 2; }
+        Some(a) => {
+          if a.sender != "sender" || a.kid != "key" || a.region != "region" || a.organization != "org" { return 3; }
+        }
+      }
+      if !adopted(&s, &anchor_pub, &issue_role, 100, true, &mut log) { return 4; }
+      if !adopted(&s, &anchor_pub, &issue_role, 199, true, &mut log) { return 5; }
+      if adopted(&s, &anchor_pub, &issue_role, 99, true, &mut log) { return 6; }
+      if adopted(&s, &anchor_pub, &issue_role, 200, true, &mut log) { return 7; }
+      if adopted(&s, &anchor_pub, &issue_role, 150, false, &mut log) { return 8; }
+      if adopted(&s, &anchor_pub, &relay_role, 150, true, &mut log) { return 9; }
+      if adopted(&s, &other_pub, &issue_role, 150, true, &mut log) { return 10; }
+      match authority_from_grant(&s, "other-anchor", &anchor_pub, "issue", trusted(150), &mut log) {
+        None => {}
+        Some(_) => { return 11; }
+      }
+      let mut i = 0;
+      while i < 10 {
+        s.grant = base(subject_pub.clone());
+        if i == 0 { s.grant.version = 2; }
+        if i == 1 { s.grant.anchor = "other-anchor"; }
+        if i == 2 { s.grant.sequence = 8; }
+        if i == 3 { s.grant.sender = "other"; }
+        if i == 4 { s.grant.kid = "other"; }
+        if i == 5 { s.grant.key = other_pub.clone(); }
+        if i == 6 { s.grant.role = "relay"; }
+        if i == 7 { s.grant.region = "other"; }
+        if i == 8 { s.grant.organization = "other"; }
+        if i == 9 { s.grant.not_after = 201; }
+        if adopted(&s, &anchor_pub, &s.grant.role.clone(), 150, true, &mut log) { return 20 + i; }
+        i = i + 1;
+      }
+    }
+  }
+  if log.len() != 20 { return 40; }
+  match log.get(0) {
+    None => { return 41; }
+    Some(e) => { if !e.success || e.operation != "grant_issue" || e.sequence != 1 { return 42; } }
+  }
+  match log.get(1) {
+    None => { return 43; }
+    Some(e) => { if !e.success || e.operation != "grant_adopt" || e.reason != "adopted" { return 44; } }
+  }
+  match log.get(5) {
+    None => { return 45; }
+    Some(e) => { if e.success || e.reason != "expired" { return 46; } }
+  }
+  match log.get(6) {
+    None => { return 47; }
+    Some(e) => { if e.success || e.reason != "clock untrusted" { return 48; } }
+  }
+  return 0;
+}
+
+fn main() -> Int
+  intent "試験専用のダミー鍵で起点鍵署名の権限配布物を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let a = "11111111111111111111111111111111".as_bytes();
+  let b = "22222222222222222222222222222222".as_bytes();
+  let c = "33333333333333333333333333333333".as_bytes();
+  let mut log = List.new();
+  match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(a)) {
+    Err(_) => { return 90; }
+    Ok(anchor) => {
+      match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(b)) {
+        Err(_) => { return 91; }
+        Ok(other) => {
+          match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(c)) {
+            Err(_) => { return 92; }
+            Ok(subject) => { return exercise(&anchor, &other, &subject, &mut log); }
+          }
+        }
+      }
+    }
+  }
+}
