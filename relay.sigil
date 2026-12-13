@@ -802,6 +802,128 @@ fn check_origin(s: &Signed, auth: &Option<Authority>) -> String
   }
 }
 
+// ADR 0002 §3: 起点鍵の更新。新旧両方の起点鍵で署名した引き継ぎ配布物。
+pub struct Handover {
+  version: Int,
+  id: String,
+  old_anchor: String,
+  new_anchor: String,
+  new_key: EcdsaP256PublicKey,
+  sequence: Int,
+  not_before: Int,
+  not_after: Int,
+}
+
+pub struct SignedHandover {
+  handover: Handover,
+  old_signature: EcdsaP256Signature,
+  new_signature: EcdsaP256Signature,
+}
+
+pub struct Anchor {
+  id: String,
+  key: EcdsaP256PublicKey,
+  sequence: Int,
+}
+
+pub fn handover(id: String, old_anchor: String, new_anchor: String, new_key: EcdsaP256PublicKey, sequence: Int, not_before: Int, not_after: Int) -> Handover
+  intent "引き継ぎ配布物を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Handover { version: 1, id: id, old_anchor: old_anchor, new_anchor: new_anchor, new_key: new_key, sequence: sequence, not_before: not_before, not_after: not_after };
+}
+
+pub fn handover_canonical(h: &Handover) -> Bytes
+  intent "引き継ぎ配布物の署名対象を、他の署名対象とは別の接頭辞で構成する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "sigil-relay/handover".as_bytes();
+  out.push_u64_be(h.version);
+  field(&mut out, &h.id.as_bytes());
+  field(&mut out, &h.old_anchor.as_bytes());
+  field(&mut out, &h.new_anchor.as_bytes());
+  field(&mut out, &h.new_key.to_bytes());
+  out.push_u64_be(h.sequence);
+  out.push_u64_be(h.not_before);
+  out.push_u64_be(h.not_after);
+  return out;
+}
+
+pub fn issue_handover(h: Handover, old_key: &EcdsaP256PrivateKey, new_key: &EcdsaP256PrivateKey, context: Context, log: &mut List<Event>) -> Option<SignedHandover>
+  intent "旧・新の両方の起点鍵で署名し、発行を記録する。どちらかの署名に失敗したら None"
+  requires none
+  ensures none
+  effects none
+{
+  let data = handover_canonical(&h);
+  match ecdsa_p256_sign(&old_key, &data) {
+    Err(_) => {
+      record(&mut log, context, "handover_issue", &h.new_anchor.as_bytes(), sha256(&data), false, "sign failed");
+      return None;
+    }
+    Ok(old_signature) => {
+      match ecdsa_p256_sign(&new_key, &data) {
+        Err(_) => {
+          record(&mut log, context, "handover_issue", &h.new_anchor.as_bytes(), sha256(&data), false, "sign failed");
+          return None;
+        }
+        Ok(new_signature) => {
+          record(&mut log, context, "handover_issue", &h.new_anchor.as_bytes(), sha256(&data), true, "issued");
+          return Some(SignedHandover { handover: h, old_signature: old_signature, new_signature: new_signature });
+        }
+      }
+    }
+  }
+}
+
+fn handover_reason(s: &SignedHandover, current: &Anchor, context: &Context) -> String
+  intent "棄却の理由を、検証の順に最初の 1 つだけ返す"
+  requires none
+  ensures none
+  effects none
+{
+  if s.handover.version != 1 { return "unsupported version"; }
+  if s.handover.old_anchor != current.id { return "unknown anchor"; }
+  if s.handover.new_anchor == current.id { return "same anchor"; }
+  let data = handover_canonical(&s.handover);
+  if !ecdsa_p256_verify(&current.key, &data, &s.old_signature) { return "invalid old signature"; }
+  if !ecdsa_p256_verify(&s.handover.new_key, &data, &s.new_signature) { return "invalid new signature"; }
+  if !context.trusted { return "clock untrusted"; }
+  if context.at < s.handover.not_before { return "not yet valid"; }
+  if context.at >= s.handover.not_after { return "expired"; }
+  if s.handover.sequence <= current.sequence { return "stale sequence"; }
+  return "adopted";
+}
+
+pub fn adopt_handover(s: SignedHandover, current: Anchor, context: Context, log: &mut List<Event>) -> Option<Anchor>
+  intent "現在の起点鍵・新しい起点鍵の両方の署名、時計の信頼、有効期間、連番を確認できた引き継ぎだけから新しい起点鍵を返し、結果を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let reason = handover_reason(&s, &current, &context);
+  let digest = sha256(&handover_canonical(&s.handover));
+  if reason == "adopted" {
+    record(&mut log, context, "handover_adopt", &s.handover.new_anchor.as_bytes(), digest, true, reason);
+    return Some(Anchor { id: s.handover.new_anchor.clone(), key: s.handover.new_key.clone(), sequence: s.handover.sequence });
+  }
+  record(&mut log, context, "handover_adopt", &s.handover.new_anchor.as_bytes(), digest, false, reason);
+  return None;
+}
+
+pub fn anchor(id: String, key: EcdsaP256PublicKey) -> Anchor
+  intent "事前配布した最初の起点鍵を作る（連番は 0）"
+  requires none
+  ensures none
+  effects none
+{
+  return Anchor { id: id, key: key, sequence: 0 };
+}
+
 fn lookup(store: &Store, item: &Bytes) -> Int
   intent "未知なら 0、同一なら 1、同じ ID の別内容なら 2"
   requires none
