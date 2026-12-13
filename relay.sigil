@@ -787,26 +787,51 @@ pub fn key_status(current: &Option<SignedRevocation>, kid: &String, context: &Co
 // ADR 0002 §3: 更新交換段。起点鍵が署名した配布物とスナップショットだけを持ち、
 // 報告の一覧・本文は型の上で持たない（自己検証できるものだけを相互認証より前に渡す）。
 pub struct UpdateSet {
+  anchor: String,
   grants: List<SignedGrant>,
   revocation: Option<SignedRevocation>,
 }
 
-pub fn update_set() -> UpdateSet
-  intent "空の更新の集合を作る"
+pub fn update_set(anchor: String) -> UpdateSet
+  intent "指定の起点鍵 ID だけを扱う空の更新の集合を作る。集合は 1 つの起点鍵に結び付け、別の起点鍵の更新は受け付けない"
   requires none
   ensures none
   effects none
 {
-  return UpdateSet { grants: List.new(), revocation: None };
+  return UpdateSet { anchor: anchor, grants: List.new(), revocation: None };
 }
 
-pub fn update_offer(set: &UpdateSet) -> UpdateSet
-  intent "相手へ渡す更新の束を作る。渡すのは起点鍵の署名付きの配布物とスナップショットだけ"
+pub fn update_pages(set: &UpdateSet) -> Int
+  intent "相手へ渡す束の数を返す。権限配布物は 1 束あたりの上限で分け、スナップショットは先頭の束に載せる。空でも 1 束"
   requires none
   ensures none
   effects none
 {
-  return UpdateSet { grants: set.grants.clone(), revocation: set.revocation.clone() };
+  let n = set.grants.len();
+  let limit = update_limit();
+  if n == 0 { return 1; }
+  return (n + limit - 1) / limit;
+}
+
+pub fn update_offer(set: &UpdateSet, page: Int) -> UpdateSet
+  intent "page 番目（0 始まり）の束を作る。渡すのは起点鍵の署名付きの配布物とスナップショットだけで、上限を超えないよう分ける。範囲外の page は空の束"
+  requires none
+  ensures none
+  effects none
+{
+  let limit = update_limit();
+  let mut out = UpdateSet { anchor: set.anchor.clone(), grants: List.new(), revocation: None };
+  let mut i = page * limit;
+  let end = i + limit;
+  while i < set.grants.len() && i < end {
+    match set.grants.get(i) {
+      None => {}
+      Some(g) => { out.grants.push(g.clone()); }
+    }
+    i = i + 1;
+  }
+  if page == 0 { out.revocation = set.revocation.clone(); }
+  return out;
 }
 
 fn update_limit() -> Int
@@ -866,6 +891,10 @@ pub fn accept_update(set: &mut UpdateSet, bundle: UpdateSet, anchor: String, anc
   ensures none
   effects none
 {
+  if set.anchor != anchor || bundle.anchor != anchor {
+    record(&mut log, context, "update_bundle", &anchor.as_bytes(), sha256(&Bytes.new()), false, "anchor mismatch");
+    return 0;
+  }
   if bundle.grants.len() > update_limit() {
     record(&mut log, context, "update_bundle", &anchor.as_bytes(), sha256(&Bytes.new()), false, "bundle too large");
     return 0;
