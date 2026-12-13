@@ -1,0 +1,175 @@
+// ADR 0002 順序 2: 失効スナップショットの検証と、期限による保留の判定。試験専用のダミー鍵のみ。
+fn trusted(at: Int) -> Context
+  intent "時計を信頼できる試験端末の処理情報を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return audit_context("test", "test-peer", at, true);
+}
+
+fn snap(anchor: &String, sequence: Int, issued: Int, next_update: Int, kids: &List<String>) -> Revocation
+  intent "指定の鍵 ID を日時 50 で失効させた試験用スナップショットを作る"
+  requires none
+  ensures none
+  effects none
+{
+  let mut rows = List.new();
+  let mut i = 0;
+  while i < kids.len() {
+    match kids.get(i) {
+      None => {}
+      Some(k) => { rows.push(revoked(k.clone(), 50)); }
+    }
+    i = i + 1;
+  }
+  return revocation(anchor.clone(), sequence, issued, next_update, rows);
+}
+
+fn status_at(s: &Option<SignedRevocation>, kid: &String, at: Int, clock_ok: Bool) -> String
+  intent "指定の時刻・時計の信頼で鍵の状態を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let ctx = audit_context("test", "test-peer", at, clock_ok);
+  return key_status(&s, &kid, &ctx);
+}
+
+fn logged(log: &List<Event>, index: Int, ok: Bool, reason: &String) -> Bool
+  intent "監査記録の指定位置の結果と理由が期待どおりかを返す"
+  requires none
+  ensures none
+  effects none
+{
+  match log.get(index) {
+    None => { return false; }
+    Some(e) => { return e.success == ok && e.reason == reason; }
+  }
+}
+
+fn exercise(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, log: &mut List<Event>) -> Option<Int>
+  intent "署名・全項目の改変・連番・期限境界・時計の信頼・失効の優先を検査し、失敗箇所を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let anchor_pub = ecdsa_p256_public_key(&anchor);
+  let name = "anchor";
+  let mut one = List.new();
+  one.push("bad");
+  let none_kids = List.new();
+
+  // 失効が無いスナップショットも空の一覧で発行でき、期間内は問題なし。
+  let empty = issue_revocation(snap(&name, 1, 100, 200, &none_kids), &anchor, trusted(100), &mut log)?;
+  let cur0 = adopt_revocation(empty, None, "anchor", &anchor_pub, trusted(100), &mut log)?;
+  let held = Some(cur0);
+  if status_at(&held, &"good", 100, true) != "clear" { return Some(3); }
+  if status_at(&held, &"good", 199, true) != "clear" { return Some(4); }
+  // 期限（next_update）ちょうどで保留、発行日時より前も保留。
+  if status_at(&held, &"good", 200, true) != "hold" { return Some(5); }
+  if status_at(&held, &"good", 99, true) != "hold" { return Some(6); }
+  // 時計を信頼できない間は期間内でも保留。
+  if status_at(&held, &"good", 150, false) != "hold" { return Some(7); }
+  // スナップショットが無い間は保留。
+  let nothing = None;
+  if status_at(&nothing, &"good", 150, true) != "hold" { return Some(8); }
+
+  // 連番が大きいものだけを採用し、累積なので途中の連番が無くても失効を取りこぼさない。
+  let second = issue_revocation(snap(&name, 5, 150, 300, &one), &anchor, trusted(150), &mut log)?;
+  let cur1 = adopt_revocation(second, held, "anchor", &anchor_pub, trusted(150), &mut log)?;
+  let held1 = Some(cur1);
+  if status_at(&held1, &"bad", 160, true) != "revoked" { return Some(12); }
+  if status_at(&held1, &"good", 160, true) != "clear" { return Some(13); }
+  // 失効の掲載は期限切れ・時計不信でも優先する。
+  if status_at(&held1, &"bad", 300, true) != "revoked" { return Some(14); }
+  if status_at(&held1, &"bad", 160, false) != "revoked" { return Some(15); }
+  if status_at(&held1, &"good", 300, true) != "hold" { return Some(16); }
+
+  // 古い連番・同じ連番は採用しない（失効の巻き戻しを防ぐ）。
+  let older = issue_revocation(snap(&name, 3, 120, 400, &none_kids), &anchor, trusted(150), &mut log)?;
+  if adopt_revocation(older, held1.clone(), "anchor", &anchor_pub, trusted(160), &mut log).is_some() { return Some(21); }
+  let same = issue_revocation(snap(&name, 5, 150, 400, &none_kids), &anchor, trusted(150), &mut log)?;
+  if adopt_revocation(same, held1.clone(), "anchor", &anchor_pub, trusted(160), &mut log).is_some() { return Some(23); }
+
+  // 別の起点鍵の署名・別の起点鍵 ID は採用しない。
+  let forged = issue_revocation(snap(&name, 9, 150, 400, &none_kids), &other, trusted(150), &mut log)?;
+  if adopt_revocation(forged, None, "anchor", &anchor_pub, trusted(160), &mut log).is_some() { return Some(31); }
+  let wrong_name = "other-anchor";
+  let wrong = issue_revocation(snap(&wrong_name, 9, 150, 400, &none_kids), &anchor, trusted(150), &mut log)?;
+  if adopt_revocation(wrong, None, "anchor", &anchor_pub, trusted(160), &mut log).is_some() { return Some(33); }
+
+  // 全項目の改変は署名検証で検出される（失効の一覧の削除・追加・書換えを含む）。
+  let base = issue_revocation(snap(&name, 5, 150, 300, &one), &anchor, trusted(150), &mut log)?;
+  let data = revocation_canonical(&base.revocation);
+  if !ecdsa_p256_verify(&anchor_pub, &data, &base.signature) { return Some(41); }
+  let mut i = 0;
+  while i < 7 {
+    let mut m = base.revocation.clone();
+    if i == 0 { m.version = 2; }
+    if i == 1 { m.anchor = "anchor2"; }
+    if i == 2 { m.sequence = 6; }
+    if i == 3 { m.issued = 151; }
+    if i == 4 { m.next_update = 301; }
+    if i == 5 { m.revoked = List.new(); }
+    if i == 6 { m.revoked.push(revoked("extra", 50)); }
+    if ecdsa_p256_verify(&anchor_pub, &revocation_canonical(&m), &base.signature) { return Some(50 + i); }
+    i = i + 1;
+  }
+  let mut at = base.revocation.clone();
+  at.revoked = List.new();
+  at.revoked.push(revoked("bad", 51));
+  if ecdsa_p256_verify(&anchor_pub, &revocation_canonical(&at), &base.signature) { return Some(60); }
+  let mut kid = base.revocation.clone();
+  kid.revoked = List.new();
+  kid.revoked.push(revoked("bad2", 50));
+  if ecdsa_p256_verify(&anchor_pub, &revocation_canonical(&kid), &base.signature) { return Some(61); }
+  // 版が未対応のものは署名が正しくても採用しない。
+  let mut v2 = snap(&name, 11, 150, 300, &none_kids);
+  v2.version = 2;
+  let signed_v2 = issue_revocation(v2, &anchor, trusted(150), &mut log)?;
+  if adopt_revocation(signed_v2, None, "anchor", &anchor_pub, trusted(160), &mut log).is_some() { return Some(63); }
+
+  // 期限切れでも、検証できる累積の一覧は採用できる（保留の判定は別）。
+  let late = issue_revocation(snap(&name, 12, 150, 160, &one), &anchor, trusted(150), &mut log)?;
+  let cur2 = adopt_revocation(late, None, "anchor", &anchor_pub, trusted(500), &mut log)?;
+  let held2 = Some(cur2);
+  if status_at(&held2, &"bad", 500, true) != "revoked" { return Some(72); }
+  if status_at(&held2, &"good", 500, true) != "hold" { return Some(73); }
+
+  // 監査記録: 発行・採用・棄却の順と理由（本文や秘密鍵は含まない）。
+  if log.len() != 17 { return Some(80 + log.len()); }
+  if !logged(&log, 1, true, &"adopted") { return Some(100); }
+  if !logged(&log, 5, false, &"stale sequence") { return Some(101); }
+  if !logged(&log, 7, false, &"stale sequence") { return Some(102); }
+  if !logged(&log, 9, false, &"invalid signature") { return Some(103); }
+  if !logged(&log, 11, false, &"unknown anchor") { return Some(104); }
+  if !logged(&log, 14, false, &"unsupported version") { return Some(105); }
+  if !logged(&log, 16, true, &"adopted") { return Some(106); }
+  return Some(0);
+}
+
+fn main() -> Int
+  intent "試験専用のダミー鍵で失効スナップショットを検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let a = "11111111111111111111111111111111".as_bytes();
+  let b = "22222222222222222222222222222222".as_bytes();
+  let mut log = List.new();
+  match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(a)) {
+    Err(_) => { return 90; }
+    Ok(anchor) => {
+      match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(b)) {
+        Err(_) => { return 91; }
+        Ok(other) => {
+          match exercise(&anchor, &other, &mut log) {
+            None => { return 1; }
+            Some(code) => { return code; }
+          }
+        }
+      }
+    }
+  }
+}

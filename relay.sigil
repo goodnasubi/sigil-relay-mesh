@@ -625,6 +625,165 @@ pub fn authority_from_grant(s: &SignedGrant, anchor: String, anchor_key: &EcdsaP
   return None;
 }
 
+// ADR 0002 §2: 起点鍵が署名する累積の失効スナップショット。
+pub struct Revoked {
+  kid: String,
+  at: Int,
+}
+
+pub struct Revocation {
+  version: Int,
+  anchor: String,
+  sequence: Int,
+  issued: Int,
+  next_update: Int,
+  revoked: List<Revoked>,
+}
+
+pub struct SignedRevocation {
+  revocation: Revocation,
+  signature: EcdsaP256Signature,
+}
+
+pub fn revoked(kid: String, at: Int) -> Revoked
+  intent "失効した鍵 ID と失効日時を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Revoked { kid: kid, at: at };
+}
+
+pub fn revocation(anchor: String, sequence: Int, issued: Int, next_update: Int, revoked: List<Revoked>) -> Revocation
+  intent "失効スナップショットを作る。失効が無い期間は空の一覧で作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Revocation { version: 1, anchor: anchor, sequence: sequence, issued: issued, next_update: next_update, revoked: revoked };
+}
+
+pub fn revocation_canonical(r: &Revocation) -> Bytes
+  intent "失効スナップショットの署名対象を、他の署名対象とは別の接頭辞で構成する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "sigil-relay/revocation".as_bytes();
+  out.push_u64_be(r.version);
+  field(&mut out, &r.anchor.as_bytes());
+  out.push_u64_be(r.sequence);
+  out.push_u64_be(r.issued);
+  out.push_u64_be(r.next_update);
+  out.push_u64_be(r.revoked.len());
+  let mut i = 0;
+  while i < r.revoked.len() {
+    match r.revoked.get(i) {
+      None => {}
+      Some(e) => {
+        field(&mut out, &e.kid.as_bytes());
+        out.push_u64_be(e.at);
+      }
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+pub fn issue_revocation(r: Revocation, anchor_key: &EcdsaP256PrivateKey, context: Context, log: &mut List<Event>) -> Option<SignedRevocation>
+  intent "起点鍵で失効スナップショットに署名し、発行を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let data = revocation_canonical(&r);
+  match ecdsa_p256_sign(&anchor_key, &data) {
+    Err(_) => {
+      record(&mut log, context, "revocation_issue", &r.anchor.as_bytes(), sha256(&data), false, "sign failed");
+      return None;
+    }
+    Ok(signature) => {
+      record(&mut log, context, "revocation_issue", &r.anchor.as_bytes(), sha256(&data), true, "issued");
+      return Some(SignedRevocation { revocation: r, signature: signature });
+    }
+  }
+}
+
+fn revocation_reason(s: &SignedRevocation, current: &Option<SignedRevocation>, anchor: &String, anchor_key: &EcdsaP256PublicKey) -> String
+  intent "棄却の理由を、検証の順に最初の 1 つだけ返す。期限切れでも累積の一覧は採用できる"
+  requires none
+  ensures none
+  effects none
+{
+  if s.revocation.version != 1 { return "unsupported version"; }
+  if s.revocation.anchor != anchor { return "unknown anchor"; }
+  let data = revocation_canonical(&s.revocation);
+  if !ecdsa_p256_verify(&anchor_key, &data, &s.signature) { return "invalid signature"; }
+  match current {
+    None => {}
+    Some(c) => {
+      if s.revocation.sequence <= c.revocation.sequence { return "stale sequence"; }
+    }
+  }
+  return "adopted";
+}
+
+pub fn adopt_revocation(s: SignedRevocation, current: Option<SignedRevocation>, anchor: String, anchor_key: &EcdsaP256PublicKey, context: Context, log: &mut List<Event>) -> Option<SignedRevocation>
+  intent "検証でき、採用中より連番が大きいスナップショットだけを採用して返し、結果を記録する。棄却時は None"
+  requires none
+  ensures none
+  effects none
+{
+  let reason = revocation_reason(&s, &current, &anchor, &anchor_key);
+  let digest = sha256(&revocation_canonical(&s.revocation));
+  if reason == "adopted" {
+    record(&mut log, context, "revocation_adopt", &s.revocation.anchor.as_bytes(), digest, true, reason);
+    return Some(s);
+  }
+  record(&mut log, context, "revocation_adopt", &s.revocation.anchor.as_bytes(), digest, false, reason);
+  return None;
+}
+
+fn revocation_fresh(current: &Option<SignedRevocation>, context: &Context) -> Bool
+  intent "採用中のスナップショットが、起点鍵の署名した発行日時と期限の範囲内で最新と確認できるかを返す"
+  requires none
+  ensures none
+  effects none
+{
+  if !context.trusted { return false; }
+  match current {
+    None => { return false; }
+    Some(c) => {
+      return context.at >= c.revocation.issued && context.at < c.revocation.next_update;
+    }
+  }
+}
+
+pub fn key_status(current: &Option<SignedRevocation>, kid: &String, context: &Context) -> String
+  intent "鍵が失効済み・保留・問題なしのどれかを返す。失効の掲載は期限切れでも優先し、最新と確認できない間は保留にする"
+  requires none
+  ensures none
+  effects none
+{
+  match current {
+    None => {}
+    Some(c) => {
+      let mut i = 0;
+      while i < c.revocation.revoked.len() {
+        match c.revocation.revoked.get(i) {
+          None => {}
+          Some(e) => {
+            if e.kid == kid { return "revoked"; }
+          }
+        }
+        i = i + 1;
+      }
+    }
+  }
+  if !revocation_fresh(&current, &context) { return "hold"; }
+  return "clear";
+}
+
 fn check_origin(s: &Signed, auth: &Option<Authority>) -> String
   intent "検証材料の不足と権限・署名の不一致を区別する"
   requires none
