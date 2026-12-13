@@ -1,0 +1,273 @@
+// ADR 0002 順序 3: 更新交換段と、保留した報告の再検証。試験専用のダミー鍵のみ。
+fn trusted(at: Int) -> Context
+  intent "時計を信頼できる試験端末の処理情報を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return audit_context("test", "test-peer", at, true);
+}
+
+fn mk(anchor_key: &EcdsaP256PrivateKey, subject: &EcdsaP256PublicKey, name: &String, sender: &String, kid: &String, sequence: Int, not_after: Int, log: &mut List<Event>) -> Option<SignedGrant>
+  intent "指定の主体・連番・終了日時の配布物に起点鍵で署名する（開始は 100）"
+  requires none
+  ensures none
+  effects none
+{
+  let g = grant(name.clone(), "id", sequence, sender.clone(), kid.clone(), subject.clone(), "issue", "region", "org", 100, not_after);
+  return issue_grant(g, &anchor_key, trusted(100), &mut log);
+}
+
+fn round_sender(round: Int, index: Int) -> String
+  intent "試験用の主体名を round と index から作る（先頭の文字で区別する）"
+  requires none
+  ensures none
+  effects none
+{
+  let mut name = "sender-".as_bytes();
+  name.push(65 + round);
+  name.push(65 + index / 26);
+  name.push(65 + index % 26);
+  return name.to_string_utf8().unwrap_or("x");
+}
+
+fn revoke_key(anchor_key: &EcdsaP256PrivateKey, sequence: Int, kids: &List<String>, log: &mut List<Event>) -> Option<SignedRevocation>
+  intent "指定の鍵 ID を失効させた、期間 100〜300 のスナップショットに署名する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut rows = List.new();
+  let mut i = 0;
+  while i < kids.len() {
+    rows.push(revoked(kids.get(i)?.clone(), 50));
+    i = i + 1;
+  }
+  return issue_revocation(revocation("anchor", sequence, 100, 300, rows), &anchor_key, trusted(100), &mut log);
+}
+
+fn pure_checks(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subject: &EcdsaP256PrivateKey, log: &mut List<Event>) -> Option<Int>
+  intent "束の検証・連番の比較・上限・失効と保留による Authority の可否を検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let anchor_pub = ecdsa_p256_public_key(&anchor);
+  let subject_pub = ecdsa_p256_public_key(&subject);
+  let name = "anchor";
+  let s1 = "s1";
+  let s2 = "s2";
+  let issue = "issue";
+  let none_kids = List.new();
+  let mut set = update_set("anchor");
+
+  // 連番 2 を先に、連番 1 を後に受け取っても、新しい方が残る。
+  let mut b1 = update_bundle("anchor");
+  bundle_add_grant(&mut b1, mk(&anchor, &subject_pub, &name, &s1, &"key", 2, 200, &mut log)?);
+  bundle_add_grant(&mut b1, mk(&anchor, &subject_pub, &name, &s1, &"key", 1, 200, &mut log)?);
+  // 別の主体の配布物は、同じ束の中で後着でも捨てない。
+  bundle_add_grant(&mut b1, mk(&anchor, &subject_pub, &name, &s2, &"key2", 1, 200, &mut log)?);
+  if accept_update(&mut set, b1, "anchor", &anchor_pub, trusted(150), &mut log) != 2 { return Some(1); }
+  if set.grants.len() != 2 { return Some(2); }
+  if update_slot(&set, &s1, &"key") < 0 || update_slot(&set, &s2, &"key2") < 0 { return Some(3); }
+  if set.grants.get(update_slot(&set, &s1, &"key"))?.grant.sequence != 2 { return Some(4); }
+
+  // 同じ連番の再受信・古い連番は採用しない。
+  let mut again = update_bundle("anchor");
+  bundle_add_grant(&mut again, mk(&anchor, &subject_pub, &name, &s1, &"key", 2, 200, &mut log)?);
+  if accept_update(&mut set, again, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(5); }
+  // 新しい連番は置き換える（件数は増えない）。
+  let mut newer = update_bundle("anchor");
+  bundle_add_grant(&mut newer, mk(&anchor, &subject_pub, &name, &s1, &"key", 3, 250, &mut log)?);
+  if accept_update(&mut set, newer, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(6); }
+  if set.grants.len() != 2 { return Some(7); }
+
+  // 別の起点鍵の署名・別の起点鍵 ID・期限切れ・時計不信は採用しない。
+  let mut bad = update_bundle("anchor");
+  bundle_add_grant(&mut bad, mk(&other, &subject_pub, &name, &"s3", &"key", 1, 200, &mut log)?);
+  bundle_add_grant(&mut bad, mk(&anchor, &subject_pub, &"other-anchor", &"s4", &"key", 1, 200, &mut log)?);
+  bundle_add_grant(&mut bad, mk(&anchor, &subject_pub, &name, &"s5", &"key", 1, 150, &mut log)?);
+  if accept_update(&mut set, bad, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(8); }
+  let mut skewed = update_bundle("anchor");
+  bundle_add_grant(&mut skewed, mk(&anchor, &subject_pub, &name, &"s6", &"key", 1, 200, &mut log)?);
+  if accept_update(&mut set, skewed, "anchor", &anchor_pub, audit_context("test", "test-peer", 150, false), &mut log) != 0 { return Some(9); }
+  if set.grants.len() != 2 { return Some(10); }
+
+  // 件数が上限を超える束は全体を棄却する。
+  let mut big = update_bundle("anchor");
+  let mut n = 0;
+  while n < 65 {
+    bundle_add_grant(&mut big, mk(&anchor, &subject_pub, &name, &"bulk", &"key", n + 1, 200, &mut log)?);
+    n = n + 1;
+  }
+  if accept_update(&mut set, big, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(11); }
+  if set.grants.len() != 2 { return Some(12); }
+
+  // スナップショットが無い間は保留で、Authority は作らない。
+  if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "hold" { return Some(20); }
+  if update_authority(&set, &s1, &"key", &issue, &trusted(150)).is_some() { return Some(21); }
+  // 空のスナップショットを採用すると問題なし。期間（開始 100・終了 250）の境界も確かめる。
+  let mut fresh = update_bundle("anchor");
+  bundle_add_revocation(&mut fresh, revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  if accept_update(&mut set, fresh, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(22); }
+  if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "clear" { return Some(23); }
+  if update_authority(&set, &s1, &"key", &issue, &trusted(150)).is_none() { return Some(24); }
+  if update_state(&set, &s1, &"key", &"relay", &trusted(150)) != "role mismatch" { return Some(25); }
+  if update_state(&set, &"nobody", &"key", &issue, &trusted(150)) != "missing authority" { return Some(26); }
+  if update_state(&set, &s1, &"key", &issue, &trusted(99)) != "hold" { return Some(27); }
+  if update_state(&set, &s1, &"key", &issue, &trusted(250)) != "expired" { return Some(28); }
+
+  // 失効を含む新しいスナップショットを採用すると、同じ鍵は revoked になり Authority は作らない。
+  let mut kids = List.new();
+  kids.push("key");
+  let mut rev = update_bundle("anchor");
+  bundle_add_revocation(&mut rev, revoke_key(&anchor, 2, &kids, &mut log)?);
+  if accept_update(&mut set, rev, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(30); }
+  if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "revoked" { return Some(31); }
+  if update_authority(&set, &s1, &"key", &issue, &trusted(150)).is_some() { return Some(32); }
+  // 古いスナップショット（失効の無い連番 1）を後から受けても巻き戻らない。
+  let mut old_snap = update_bundle("anchor");
+  bundle_add_revocation(&mut old_snap, revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  if accept_update(&mut set, old_snap, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(33); }
+  if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "revoked" { return Some(34); }
+
+  // 渡す束は採用済みの配布物とスナップショットだけで、別の端末が同じ検証で受け取れる。
+  let mut peer = update_set("anchor");
+  if accept_update(&mut peer, update_offer(&set, 0), "anchor", &anchor_pub, trusted(150), &mut log) != 3 { return Some(40); }
+  if update_state(&peer, &s2, &"key2", &issue, &trusted(150)) != "clear" { return Some(41); }
+  if update_state(&peer, &s1, &"key", &issue, &trusted(150)) != "revoked" { return Some(42); }
+
+  // 1 つの集合は 1 つの起点鍵だけを扱う。別の起点鍵の ID で呼んでも、別の起点鍵の束を渡しても受け付けない。
+  let mut mixed = update_set("anchor");
+  if accept_update(&mut mixed, update_offer(&set, 0), "anchor2", &anchor_pub, trusted(150), &mut log) != 0 { return Some(50); }
+  let mut stranger = update_bundle("anchor2");
+  bundle_add_grant(&mut stranger, mk(&anchor, &subject_pub, &"anchor2", &"s7", &"key", 1, 200, &mut log)?);
+  if accept_update(&mut mixed, stranger, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(51); }
+  if mixed.grants.len() != 0 || mixed.revocation.is_some() { return Some(52); }
+
+  // 上限を超える数を複数回に分けて蓄えても、束を分けて渡せば相手がすべて受け取れる（失効の情報は先頭の束）。
+  let mut many = update_set("anchor");
+  let mut round = 0;
+  while round < 2 {
+    // 主体を変えて 40 件ずつ別々の配布物を作る（同じ主体・鍵 ID は 1 件に畳まれるため）。
+    let mut distinct = update_bundle("anchor");
+    let mut m = 0;
+    while m < 40 {
+      let who = round_sender(round, m);
+      bundle_add_grant(&mut distinct, mk(&anchor, &subject_pub, &name, &who, &"k", 1, 200, &mut log)?);
+      m = m + 1;
+    }
+    let got = accept_update(&mut many, distinct, "anchor", &anchor_pub, trusted(150), &mut log);
+    if got != 40 { return Some(60 + round); }
+    round = round + 1;
+  }
+  let mut snap = update_bundle("anchor");
+  bundle_add_revocation(&mut snap, revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  if accept_update(&mut many, snap, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(63); }
+  if many.grants.len() != 80 { return Some(64); }
+  if update_pages(&many) != 2 { return Some(65); }
+  if update_offer(&many, 0).grants.len() != 64 || update_offer(&many, 1).grants.len() != 16 { return Some(66); }
+  if update_offer(&many, 0).revocation.is_none() || update_offer(&many, 1).revocation.is_some() { return Some(67); }
+  if update_offer(&many, 2).grants.len() != 0 { return Some(68); }
+  let mut receiver = update_set("anchor");
+  if accept_update(&mut receiver, update_offer(&many, 0), "anchor", &anchor_pub, trusted(150), &mut log) != 65 { return Some(69); }
+  if accept_update(&mut receiver, update_offer(&many, 1), "anchor", &anchor_pub, trusted(150), &mut log) != 16 { return Some(70); }
+  if receiver.grants.len() != 80 { return Some(71); }
+  if update_pages(&update_set("anchor")) != 1 { return Some(72); }
+
+  // 有効な配布物は、まだ有効にならない新しい連番の配布物では置き換えない（有効になった後に受ければ置き換わる）。
+  let mut fut = update_set("anchor");
+  let mut first = update_bundle("anchor");
+  bundle_add_grant(&mut first, mk(&anchor, &subject_pub, &name, &s1, &"key", 1, 200, &mut log)?);
+  if accept_update(&mut fut, first, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(80); }
+  let later = issue_grant(grant("anchor", "id", 2, "s1", "key", subject_pub.clone(), "issue", "region", "org", 160, 300), &anchor, trusted(100), &mut log)?;
+  let mut second = update_bundle("anchor");
+  bundle_add_grant(&mut second, later.clone());
+  if accept_update(&mut fut, second, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(81); }
+  if fut.grants.get(0)?.grant.sequence != 1 { return Some(82); }
+  let mut third = update_bundle("anchor");
+  bundle_add_grant(&mut third, later);
+  if accept_update(&mut fut, third, "anchor", &anchor_pub, trusted(170), &mut log) != 1 { return Some(83); }
+  if fut.grants.get(0)?.grant.sequence != 2 { return Some(84); }
+  return Some(0);
+}
+
+fn held_checks(anchor: &EcdsaP256PrivateKey, subject: &EcdsaP256PrivateKey, log: &mut List<Event>) -> Option<Int>
+  intent "権限が無くて隔離した報告が、更新の取り込み後に再検証で通ることと、失効した鍵では通らないことを検査する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let anchor_pub = ecdsa_p256_public_key(&anchor);
+  let subject_pub = ecdsa_p256_public_key(&subject);
+  let name = "anchor";
+  let site = delivery_scope("site", "region", "org", false);
+  let dst = audit_context("site", "sender", 111, false);
+  let none_kids = List.new();
+  let mut kids = List.new();
+  kids.push("key");
+  let report = issue(sample(), None, &subject, context(), &mut log)?;
+  let wire = encode(&report);
+
+  // 端末 i: 権限が無い間は隔離され（記録 1）、権限配布物と空のスナップショットの取り込み後に再検証で保存される。
+  let mut held = open_store(Path.new(&"i"))?;
+  if receive(&mut held, &wire, &dst, &None, &site) { return Some(1); }
+  let mut ok = update_set("anchor");
+  let mut bundle = update_bundle("anchor");
+  bundle_add_grant(&mut bundle, mk(&anchor, &subject_pub, &name, &"sender", &"key", 1, 200, &mut log)?);
+  bundle_add_revocation(&mut bundle, revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  if accept_update(&mut ok, bundle, "anchor", &anchor_pub, trusted(150), &mut log) != 2 { return Some(2); }
+  let auth = update_authority(&ok, &"sender", &"key", &"issue", &trusted(150));
+  if auth.is_none() { return Some(3); }
+  if !recheck(&mut held, 1, &dst, &auth, &site) { return Some(4); }
+
+  // 端末 j: 同じ報告でも、鍵が失効しているスナップショットを取り込むと Authority が作れず、再検証は通らない。
+  let mut blocked = open_store(Path.new(&"j"))?;
+  if receive(&mut blocked, &wire, &dst, &None, &site) { return Some(5); }
+  let mut gone = update_set("anchor");
+  let mut bundle2 = update_bundle("anchor");
+  bundle_add_grant(&mut bundle2, mk(&anchor, &subject_pub, &name, &"sender", &"key", 1, 200, &mut log)?);
+  bundle_add_revocation(&mut bundle2, revoke_key(&anchor, 1, &kids, &mut log)?);
+  if accept_update(&mut gone, bundle2, "anchor", &anchor_pub, trusted(150), &mut log) != 2 { return Some(6); }
+  let denied = update_authority(&gone, &"sender", &"key", &"issue", &trusted(150));
+  if denied.is_some() { return Some(7); }
+  if recheck(&mut blocked, 1, &dst, &denied, &site) { return Some(8); }
+  return Some(0);
+}
+
+fn main() -> Int
+  intent "試験専用のダミー鍵で更新交換段を検査する"
+  requires none
+  ensures none
+  effects fs, random
+{
+  let a = "11111111111111111111111111111111".as_bytes();
+  let b = "22222222222222222222222222222222".as_bytes();
+  let c = "33333333333333333333333333333333".as_bytes();
+  let mut log = List.new();
+  match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(a)) {
+    Err(_) => { return 90; }
+    Ok(anchor) => {
+      match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(b)) {
+        Err(_) => { return 91; }
+        Ok(other) => {
+          match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(c)) {
+            Err(_) => { return 92; }
+            Ok(subject) => {
+              match pure_checks(&anchor, &other, &subject, &mut log) {
+                None => { return 1; }
+                Some(code) => {
+                  if code != 0 { return code; }
+                  match held_checks(&anchor, &subject, &mut log) {
+                    None => { return 2; }
+                    Some(held) => { if held == 0 { return 0; } return 100 + held; }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -784,6 +784,239 @@ pub fn key_status(current: &Option<SignedRevocation>, kid: &String, context: &Co
   return "clear";
 }
 
+// ADR 0002 §3: 更新交換段。起点鍵が署名した配布物とスナップショットだけを持ち、
+// 報告の一覧・本文は型の上で持たない（自己検証できるものだけを相互認証より前に渡す）。
+pub struct UpdateSet {
+  anchor: String,
+  grants: List<SignedGrant>,
+  revocation: Option<SignedRevocation>,
+}
+
+// 相手へ渡す・相手から受け取る束。採用済みの状態（UpdateSet）とは別の型で、accept_update を通ったものだけが集合に入る。
+pub struct UpdateBundle {
+  anchor: String,
+  grants: List<SignedGrant>,
+  revocation: Option<SignedRevocation>,
+}
+
+pub fn update_bundle(anchor: String) -> UpdateBundle
+  intent "指定の起点鍵 ID の空の束を作る。署名付きの配布物とスナップショットは bundle_add_* で足す"
+  requires none
+  ensures none
+  effects none
+{
+  return UpdateBundle { anchor: anchor, grants: List.new(), revocation: None };
+}
+
+pub fn bundle_add_grant(bundle: &mut UpdateBundle, g: SignedGrant)
+  intent "束に署名付きの権限配布物を足す。検証は受け手の accept_update が行う"
+  requires none
+  ensures none
+  effects none
+{
+  bundle.grants.push(g);
+}
+
+pub fn bundle_add_revocation(bundle: &mut UpdateBundle, r: SignedRevocation)
+  intent "束に署名付きの失効スナップショットを足す（既にあれば置き換える）。検証は受け手の accept_update が行う"
+  requires none
+  ensures none
+  effects none
+{
+  bundle.revocation = Some(r);
+}
+
+pub fn update_set(anchor: String) -> UpdateSet
+  intent "指定の起点鍵 ID だけを扱う空の更新の集合を作る。集合は 1 つの起点鍵に結び付け、別の起点鍵の更新は受け付けない"
+  requires none
+  ensures none
+  effects none
+{
+  return UpdateSet { anchor: anchor, grants: List.new(), revocation: None };
+}
+
+pub fn update_pages(set: &UpdateSet) -> Int
+  intent "相手へ渡す束の数を返す。権限配布物は 1 束あたりの上限で分け、スナップショットは先頭の束に載せる。空でも 1 束"
+  requires none
+  ensures none
+  effects none
+{
+  let n = set.grants.len();
+  let limit = update_limit();
+  if n == 0 { return 1; }
+  return (n + limit - 1) / limit;
+}
+
+pub fn update_offer(set: &UpdateSet, page: Int) -> UpdateBundle
+  intent "page 番目（0 始まり）の束を作る。渡すのは起点鍵の署名付きの配布物とスナップショットだけで、上限を超えないよう分ける。範囲外の page は空の束"
+  requires none
+  ensures none
+  effects none
+{
+  let limit = update_limit();
+  let mut out = UpdateBundle { anchor: set.anchor.clone(), grants: List.new(), revocation: None };
+  let mut i = page * limit;
+  let end = i + limit;
+  while i < set.grants.len() && i < end {
+    match set.grants.get(i) {
+      None => {}
+      Some(g) => { out.grants.push(g.clone()); }
+    }
+    i = i + 1;
+  }
+  if page == 0 { out.revocation = set.revocation.clone(); }
+  return out;
+}
+
+fn update_limit() -> Int
+  intent "1 回の束で受け入れる権限配布物の件数の上限（容量・頻度の上限は ADR 0002 の未決定事項で、これは暫定の件数だけの歯止め）"
+  requires none
+  ensures none
+  effects none
+{
+  return 64;
+}
+
+fn update_slot(set: &UpdateSet, sender: &String, kid: &String) -> Int
+  intent "同じ主体・鍵 ID の採用済み配布物の位置を返す。無ければ -1"
+  requires none
+  ensures none
+  effects none
+{
+  let mut i = 0;
+  while i < set.grants.len() {
+    match set.grants.get(i) {
+      None => {}
+      Some(g) => {
+        if g.grant.sender == sender && g.grant.kid == kid { return i; }
+      }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn update_grant_reason(g: &SignedGrant, set: &UpdateSet, anchor: &String, anchor_key: &EcdsaP256PublicKey, context: &Context) -> String
+  intent "束の中の権限配布物の棄却の理由を、検証の順に最初の 1 つだけ返す。連番は同じ起点鍵・主体・鍵 ID の中だけで比べる"
+  requires none
+  ensures none
+  effects none
+{
+  if g.grant.version != 1 { return "unsupported version"; }
+  if g.grant.anchor != anchor { return "unknown anchor"; }
+  if !ecdsa_p256_verify(&anchor_key, &grant_canonical(&g.grant), &g.signature) { return "invalid signature"; }
+  if !context.trusted { return "clock untrusted"; }
+  if context.at >= g.grant.not_after { return "expired"; }
+  let at = update_slot(&set, &g.grant.sender, &g.grant.kid);
+  if at >= 0 {
+    match set.grants.get(at) {
+      None => {}
+      Some(prev) => {
+        if g.grant.sequence <= prev.grant.sequence { return "stale sequence"; }
+        if context.at < g.grant.not_before && context.at >= prev.grant.not_before && context.at < prev.grant.not_after { return "replacement not yet valid"; }
+      }
+    }
+  }
+  return "adopted";
+}
+
+pub fn accept_update(set: &mut UpdateSet, bundle: UpdateBundle, anchor: String, anchor_key: &EcdsaP256PublicKey, context: Context, log: &mut List<Event>) -> Int
+  intent "束を一件ずつ検証して採用し、採用した件数を返す。件数が上限を超える束は全体を棄却して記録する"
+  requires none
+  ensures none
+  effects none
+{
+  if set.anchor != anchor || bundle.anchor != anchor {
+    record(&mut log, context, "update_bundle", &anchor.as_bytes(), sha256(&Bytes.new()), false, "anchor mismatch");
+    return 0;
+  }
+  if bundle.grants.len() > update_limit() {
+    record(&mut log, context, "update_bundle", &anchor.as_bytes(), sha256(&Bytes.new()), false, "bundle too large");
+    return 0;
+  }
+  let mut adopted = 0;
+  let mut i = 0;
+  while i < bundle.grants.len() {
+    match bundle.grants.get(i) {
+      None => {}
+      Some(g) => {
+        let reason = update_grant_reason(&g, &set, &anchor, &anchor_key, &context);
+        let digest = sha256(&grant_canonical(&g.grant));
+        if reason == "adopted" {
+          let at = update_slot(&set, &g.grant.sender, &g.grant.kid);
+          let mut next = List.new();
+          let mut j = 0;
+          while j < set.grants.len() {
+            match set.grants.get(j) {
+              None => {}
+              Some(prev) => { if j != at { next.push(prev.clone()); } }
+            }
+            j = j + 1;
+          }
+          next.push(g.clone());
+          set.grants = next;
+          adopted = adopted + 1;
+          record(&mut log, context.clone(), "update_grant", &g.grant.sender.as_bytes(), digest, true, reason);
+        } else {
+          record(&mut log, context.clone(), "update_grant", &g.grant.sender.as_bytes(), digest, false, reason);
+        }
+      }
+    }
+    i = i + 1;
+  }
+  match bundle.revocation {
+    None => {}
+    Some(r) => {
+      match adopt_revocation(r, set.revocation.clone(), anchor.clone(), &anchor_key, context, &mut log) {
+        None => {}
+        Some(next) => {
+          set.revocation = Some(next);
+          adopted = adopted + 1;
+        }
+      }
+    }
+  }
+  return adopted;
+}
+
+pub fn update_state(set: &UpdateSet, sender: &String, kid: &String, role: &String, context: &Context) -> String
+  intent "主体の鍵が使えるかを、権限なし・役割違い・失効・保留・期間外・問題なしのどれかで返す"
+  requires none
+  ensures none
+  effects none
+{
+  let at = update_slot(&set, &sender, &kid);
+  if at < 0 { return "missing authority"; }
+  match set.grants.get(at) {
+    None => { return "missing authority"; }
+    Some(g) => {
+      if g.grant.role != role { return "role mismatch"; }
+      let status = key_status(&set.revocation, &kid, &context);
+      if status == "revoked" { return "revoked"; }
+      if status == "hold" { return "hold"; }
+      if context.at < g.grant.not_before { return "not yet valid"; }
+      if context.at >= g.grant.not_after { return "expired"; }
+      return "clear";
+    }
+  }
+}
+
+pub fn update_authority(set: &UpdateSet, sender: &String, kid: &String, role: &String, context: &Context) -> Option<Authority>
+  intent "状態が問題なしの主体だけから Authority を作る。失効・保留・期間外・権限なしは None で、保留した報告は再検証まで通らない"
+  requires none
+  ensures none
+  effects none
+{
+  if update_state(&set, &sender, &kid, &role, &context) != "clear" { return None; }
+  let at = update_slot(&set, &sender, &kid);
+  match set.grants.get(at) {
+    None => { return None; }
+    Some(g) => {
+      return Some(Authority { sender: g.grant.sender.clone(), kid: g.grant.kid.clone(), region: g.grant.region.clone(), organization: g.grant.organization.clone(), key: g.grant.key.clone() });
+    }
+  }
+}
+
 fn check_origin(s: &Signed, auth: &Option<Authority>) -> String
   intent "検証材料の不足と権限・署名の不一致を区別する"
   requires none
