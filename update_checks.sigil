@@ -62,42 +62,42 @@ fn pure_checks(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subjec
   let mut set = update_set("anchor");
 
   // 連番 2 を先に、連番 1 を後に受け取っても、新しい方が残る。
-  let mut b1 = update_set("anchor");
-  b1.grants.push(mk(&anchor, &subject_pub, &name, &s1, &"key", 2, 200, &mut log)?);
-  b1.grants.push(mk(&anchor, &subject_pub, &name, &s1, &"key", 1, 200, &mut log)?);
+  let mut b1 = update_bundle("anchor");
+  bundle_add_grant(&mut b1, mk(&anchor, &subject_pub, &name, &s1, &"key", 2, 200, &mut log)?);
+  bundle_add_grant(&mut b1, mk(&anchor, &subject_pub, &name, &s1, &"key", 1, 200, &mut log)?);
   // 別の主体の配布物は、同じ束の中で後着でも捨てない。
-  b1.grants.push(mk(&anchor, &subject_pub, &name, &s2, &"key2", 1, 200, &mut log)?);
+  bundle_add_grant(&mut b1, mk(&anchor, &subject_pub, &name, &s2, &"key2", 1, 200, &mut log)?);
   if accept_update(&mut set, b1, "anchor", &anchor_pub, trusted(150), &mut log) != 2 { return Some(1); }
   if set.grants.len() != 2 { return Some(2); }
   if update_slot(&set, &s1, &"key") < 0 || update_slot(&set, &s2, &"key2") < 0 { return Some(3); }
   if set.grants.get(update_slot(&set, &s1, &"key"))?.grant.sequence != 2 { return Some(4); }
 
   // 同じ連番の再受信・古い連番は採用しない。
-  let mut again = update_set("anchor");
-  again.grants.push(mk(&anchor, &subject_pub, &name, &s1, &"key", 2, 200, &mut log)?);
+  let mut again = update_bundle("anchor");
+  bundle_add_grant(&mut again, mk(&anchor, &subject_pub, &name, &s1, &"key", 2, 200, &mut log)?);
   if accept_update(&mut set, again, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(5); }
   // 新しい連番は置き換える（件数は増えない）。
-  let mut newer = update_set("anchor");
-  newer.grants.push(mk(&anchor, &subject_pub, &name, &s1, &"key", 3, 250, &mut log)?);
+  let mut newer = update_bundle("anchor");
+  bundle_add_grant(&mut newer, mk(&anchor, &subject_pub, &name, &s1, &"key", 3, 250, &mut log)?);
   if accept_update(&mut set, newer, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(6); }
   if set.grants.len() != 2 { return Some(7); }
 
   // 別の起点鍵の署名・別の起点鍵 ID・期限切れ・時計不信は採用しない。
-  let mut bad = update_set("anchor");
-  bad.grants.push(mk(&other, &subject_pub, &name, &"s3", &"key", 1, 200, &mut log)?);
-  bad.grants.push(mk(&anchor, &subject_pub, &"other-anchor", &"s4", &"key", 1, 200, &mut log)?);
-  bad.grants.push(mk(&anchor, &subject_pub, &name, &"s5", &"key", 1, 150, &mut log)?);
+  let mut bad = update_bundle("anchor");
+  bundle_add_grant(&mut bad, mk(&other, &subject_pub, &name, &"s3", &"key", 1, 200, &mut log)?);
+  bundle_add_grant(&mut bad, mk(&anchor, &subject_pub, &"other-anchor", &"s4", &"key", 1, 200, &mut log)?);
+  bundle_add_grant(&mut bad, mk(&anchor, &subject_pub, &name, &"s5", &"key", 1, 150, &mut log)?);
   if accept_update(&mut set, bad, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(8); }
-  let mut skewed = update_set("anchor");
-  skewed.grants.push(mk(&anchor, &subject_pub, &name, &"s6", &"key", 1, 200, &mut log)?);
+  let mut skewed = update_bundle("anchor");
+  bundle_add_grant(&mut skewed, mk(&anchor, &subject_pub, &name, &"s6", &"key", 1, 200, &mut log)?);
   if accept_update(&mut set, skewed, "anchor", &anchor_pub, audit_context("test", "test-peer", 150, false), &mut log) != 0 { return Some(9); }
   if set.grants.len() != 2 { return Some(10); }
 
   // 件数が上限を超える束は全体を棄却する。
-  let mut big = update_set("anchor");
+  let mut big = update_bundle("anchor");
   let mut n = 0;
   while n < 65 {
-    big.grants.push(mk(&anchor, &subject_pub, &name, &"bulk", &"key", n + 1, 200, &mut log)?);
+    bundle_add_grant(&mut big, mk(&anchor, &subject_pub, &name, &"bulk", &"key", n + 1, 200, &mut log)?);
     n = n + 1;
   }
   if accept_update(&mut set, big, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(11); }
@@ -107,8 +107,8 @@ fn pure_checks(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subjec
   if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "hold" { return Some(20); }
   if update_authority(&set, &s1, &"key", &issue, &trusted(150)).is_some() { return Some(21); }
   // 空のスナップショットを採用すると問題なし。期間（開始 100・終了 250）の境界も確かめる。
-  let mut fresh = update_set("anchor");
-  fresh.revocation = Some(revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  let mut fresh = update_bundle("anchor");
+  bundle_add_revocation(&mut fresh, revoke_key(&anchor, 1, &none_kids, &mut log)?);
   if accept_update(&mut set, fresh, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(22); }
   if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "clear" { return Some(23); }
   if update_authority(&set, &s1, &"key", &issue, &trusted(150)).is_none() { return Some(24); }
@@ -120,14 +120,14 @@ fn pure_checks(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subjec
   // 失効を含む新しいスナップショットを採用すると、同じ鍵は revoked になり Authority は作らない。
   let mut kids = List.new();
   kids.push("key");
-  let mut rev = update_set("anchor");
-  rev.revocation = Some(revoke_key(&anchor, 2, &kids, &mut log)?);
+  let mut rev = update_bundle("anchor");
+  bundle_add_revocation(&mut rev, revoke_key(&anchor, 2, &kids, &mut log)?);
   if accept_update(&mut set, rev, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(30); }
   if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "revoked" { return Some(31); }
   if update_authority(&set, &s1, &"key", &issue, &trusted(150)).is_some() { return Some(32); }
   // 古いスナップショット（失効の無い連番 1）を後から受けても巻き戻らない。
-  let mut old_snap = update_set("anchor");
-  old_snap.revocation = Some(revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  let mut old_snap = update_bundle("anchor");
+  bundle_add_revocation(&mut old_snap, revoke_key(&anchor, 1, &none_kids, &mut log)?);
   if accept_update(&mut set, old_snap, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(33); }
   if update_state(&set, &s1, &"key", &issue, &trusted(150)) != "revoked" { return Some(34); }
 
@@ -140,8 +140,8 @@ fn pure_checks(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subjec
   // 1 つの集合は 1 つの起点鍵だけを扱う。別の起点鍵の ID で呼んでも、別の起点鍵の束を渡しても受け付けない。
   let mut mixed = update_set("anchor");
   if accept_update(&mut mixed, update_offer(&set, 0), "anchor2", &anchor_pub, trusted(150), &mut log) != 0 { return Some(50); }
-  let mut stranger = update_set("anchor2");
-  stranger.grants.push(mk(&anchor, &subject_pub, &"anchor2", &"s7", &"key", 1, 200, &mut log)?);
+  let mut stranger = update_bundle("anchor2");
+  bundle_add_grant(&mut stranger, mk(&anchor, &subject_pub, &"anchor2", &"s7", &"key", 1, 200, &mut log)?);
   if accept_update(&mut mixed, stranger, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(51); }
   if mixed.grants.len() != 0 || mixed.revocation.is_some() { return Some(52); }
 
@@ -150,19 +150,19 @@ fn pure_checks(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subjec
   let mut round = 0;
   while round < 2 {
     // 主体を変えて 40 件ずつ別々の配布物を作る（同じ主体・鍵 ID は 1 件に畳まれるため）。
-    let mut distinct = update_set("anchor");
+    let mut distinct = update_bundle("anchor");
     let mut m = 0;
     while m < 40 {
       let who = round_sender(round, m);
-      distinct.grants.push(mk(&anchor, &subject_pub, &name, &who, &"k", 1, 200, &mut log)?);
+      bundle_add_grant(&mut distinct, mk(&anchor, &subject_pub, &name, &who, &"k", 1, 200, &mut log)?);
       m = m + 1;
     }
     let got = accept_update(&mut many, distinct, "anchor", &anchor_pub, trusted(150), &mut log);
     if got != 40 { return Some(60 + round); }
     round = round + 1;
   }
-  let mut snap = update_set("anchor");
-  snap.revocation = Some(revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  let mut snap = update_bundle("anchor");
+  bundle_add_revocation(&mut snap, revoke_key(&anchor, 1, &none_kids, &mut log)?);
   if accept_update(&mut many, snap, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(63); }
   if many.grants.len() != 80 { return Some(64); }
   if update_pages(&many) != 2 { return Some(65); }
@@ -198,9 +198,9 @@ fn held_checks(anchor: &EcdsaP256PrivateKey, subject: &EcdsaP256PrivateKey, log:
   let mut held = open_store(Path.new(&"i"))?;
   if receive(&mut held, &wire, &dst, &None, &site) { return Some(1); }
   let mut ok = update_set("anchor");
-  let mut bundle = update_set("anchor");
-  bundle.grants.push(mk(&anchor, &subject_pub, &name, &"sender", &"key", 1, 200, &mut log)?);
-  bundle.revocation = Some(revoke_key(&anchor, 1, &none_kids, &mut log)?);
+  let mut bundle = update_bundle("anchor");
+  bundle_add_grant(&mut bundle, mk(&anchor, &subject_pub, &name, &"sender", &"key", 1, 200, &mut log)?);
+  bundle_add_revocation(&mut bundle, revoke_key(&anchor, 1, &none_kids, &mut log)?);
   if accept_update(&mut ok, bundle, "anchor", &anchor_pub, trusted(150), &mut log) != 2 { return Some(2); }
   let auth = update_authority(&ok, &"sender", &"key", &"issue", &trusted(150));
   if auth.is_none() { return Some(3); }
@@ -210,9 +210,9 @@ fn held_checks(anchor: &EcdsaP256PrivateKey, subject: &EcdsaP256PrivateKey, log:
   let mut blocked = open_store(Path.new(&"j"))?;
   if receive(&mut blocked, &wire, &dst, &None, &site) { return Some(5); }
   let mut gone = update_set("anchor");
-  let mut bundle2 = update_set("anchor");
-  bundle2.grants.push(mk(&anchor, &subject_pub, &name, &"sender", &"key", 1, 200, &mut log)?);
-  bundle2.revocation = Some(revoke_key(&anchor, 1, &kids, &mut log)?);
+  let mut bundle2 = update_bundle("anchor");
+  bundle_add_grant(&mut bundle2, mk(&anchor, &subject_pub, &name, &"sender", &"key", 1, 200, &mut log)?);
+  bundle_add_revocation(&mut bundle2, revoke_key(&anchor, 1, &kids, &mut log)?);
   if accept_update(&mut gone, bundle2, "anchor", &anchor_pub, trusted(150), &mut log) != 2 { return Some(6); }
   let denied = update_authority(&gone, &"sender", &"key", &"issue", &trusted(150));
   if denied.is_some() { return Some(7); }
