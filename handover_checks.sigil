@@ -1,0 +1,140 @@
+// ADR 0002 順序 4: 起点鍵の更新（引き継ぎ配布物）。試験専用のダミー鍵のみ。
+fn trusted(at: Int) -> Context
+  intent "時計を信頼できる試験端末の処理情報を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return audit_context("test", "test-peer", at, true);
+}
+
+fn base(new_key: &EcdsaP256PublicKey) -> Handover
+  intent "試験用の引き継ぎ配布物を作る（有効期間は 100 以上 200 未満・連番 1）"
+  requires none
+  ensures none
+  effects none
+{
+  return handover("h-1", "anchor", "anchor2", new_key.clone(), 1, 100, 200);
+}
+
+fn adopted(s: &SignedHandover, current: &Anchor, at: Int, clock_ok: Bool, log: &mut List<Event>) -> Bool
+  intent "指定の時刻・時計の信頼で採用できるかを返す"
+  requires none
+  ensures none
+  effects none
+{
+  match adopt_handover(s.clone(), current.clone(), audit_context("test", "test-peer", at, clock_ok), &mut log) {
+    None => { return false; }
+    Some(_) => { return true; }
+  }
+}
+
+fn exercise(old_key: &EcdsaP256PrivateKey, new_key: &EcdsaP256PrivateKey, stranger: &EcdsaP256PrivateKey, log: &mut List<Event>) -> Option<Int>
+  intent "両方の署名・全項目の改変・期間境界・時計の信頼・連番・新旧の切り替えを検査し、失敗箇所を返す"
+  requires none
+  ensures none
+  effects none
+{
+  let old_pub = ecdsa_p256_public_key(&old_key);
+  let new_pub = ecdsa_p256_public_key(&new_key);
+  let stranger_pub = ecdsa_p256_public_key(&stranger);
+  let current = anchor("anchor", old_pub.clone());
+  let signed = issue_handover(base(&new_pub), &old_key, &new_key, trusted(100), &mut log)?;
+
+  if !adopted(&signed, &current, 150, true, &mut log) { return Some(1); }
+  let next = adopt_handover(signed.clone(), current.clone(), trusted(150), &mut log)?;
+  if next.id != "anchor2" || next.sequence != 1 { return Some(2); }
+  // 期間の境界: 100 は可、99 と 200 は不可。時計を信頼できない間は不可。
+  if !adopted(&signed, &current, 100, true, &mut log) { return Some(3); }
+  if !adopted(&signed, &current, 199, true, &mut log) { return Some(4); }
+  if adopted(&signed, &current, 99, true, &mut log) { return Some(5); }
+  if adopted(&signed, &current, 200, true, &mut log) { return Some(6); }
+  if adopted(&signed, &current, 150, false, &mut log) { return Some(7); }
+
+  // 片方の署名だけ（旧鍵だけ・新鍵だけ・第三者）では採用しない。
+  let data = handover_canonical(&base(&new_pub));
+  let old_sig = ecdsa_p256_sign(&old_key, &data).ok()?;
+  let new_sig = ecdsa_p256_sign(&new_key, &data).ok()?;
+  let stranger_sig = ecdsa_p256_sign(&stranger, &data).ok()?;
+  let only_old = SignedHandover { handover: base(&new_pub), old_signature: old_sig.clone(), new_signature: old_sig.clone() };
+  if adopted(&only_old, &current, 150, true, &mut log) { return Some(10); }
+  let only_new = SignedHandover { handover: base(&new_pub), old_signature: new_sig.clone(), new_signature: new_sig.clone() };
+  if adopted(&only_new, &current, 150, true, &mut log) { return Some(11); }
+  let by_stranger = SignedHandover { handover: base(&new_pub), old_signature: stranger_sig.clone(), new_signature: new_sig.clone() };
+  if adopted(&by_stranger, &current, 150, true, &mut log) { return Some(12); }
+  let new_by_stranger = SignedHandover { handover: base(&new_pub), old_signature: old_sig.clone(), new_signature: stranger_sig.clone() };
+  if adopted(&new_by_stranger, &current, 150, true, &mut log) { return Some(13); }
+  // 別の公開鍵を新しい起点鍵として名乗る（署名した鍵と一致しない）引き継ぎは採用しない。
+  let swapped = base(&stranger_pub);
+  let swapped_signed = SignedHandover { handover: swapped, old_signature: old_sig.clone(), new_signature: new_sig.clone() };
+  if adopted(&swapped_signed, &current, 150, true, &mut log) { return Some(14); }
+
+  // 全項目の改変は旧鍵の署名の検証で検出される。
+  let mut i = 0;
+  while i < 7 {
+    let mut m = base(&new_pub);
+    if i == 0 { m.version = 2; }
+    if i == 1 { m.id = "h-2"; }
+    if i == 2 { m.old_anchor = "anchor0"; }
+    if i == 3 { m.new_anchor = "anchor3"; }
+    if i == 4 { m.sequence = 2; }
+    if i == 5 { m.not_before = 99; }
+    if i == 6 { m.not_after = 201; }
+    if ecdsa_p256_verify(&old_pub, &handover_canonical(&m), &signed.old_signature) { return Some(20 + i); }
+    if ecdsa_p256_verify(&new_pub, &handover_canonical(&m), &signed.new_signature) { return Some(30 + i); }
+    i = i + 1;
+  }
+
+  // 現在の起点鍵 ID と違う旧 ID、新旧が同じ ID、連番が採用済み以下の引き継ぎは採用しない。
+  let wrong_old = issue_handover(handover("h-3", "other", "anchor2", new_pub.clone(), 1, 100, 200), &old_key, &new_key, trusted(100), &mut log)?;
+  if adopted(&wrong_old, &current, 150, true, &mut log) { return Some(40); }
+  let same = issue_handover(handover("h-4", "anchor", "anchor", new_pub.clone(), 1, 100, 200), &old_key, &new_key, trusted(100), &mut log)?;
+  if adopted(&same, &current, 150, true, &mut log) { return Some(41); }
+  let v2 = issue_handover(Handover { version: 2, id: "h-5", old_anchor: "anchor", new_anchor: "anchor2", new_key: new_pub.clone(), sequence: 1, not_before: 100, not_after: 200 }, &old_key, &new_key, trusted(100), &mut log)?;
+  if adopted(&v2, &current, 150, true, &mut log) { return Some(42); }
+  let mut advanced = current.clone();
+  advanced.sequence = 1;
+  if adopted(&signed, &advanced, 150, true, &mut log) { return Some(43); }
+
+  // 採用後は新しい起点鍵で権限配布物を検証し、旧鍵で署名した配布物は通らない。
+  let grant_new = issue_grant(grant("anchor2", "g", 1, "sender", "key", new_pub.clone(), "issue", "region", "org", 100, 200), &new_key, trusted(100), &mut log)?;
+  let grant_old = issue_grant(grant("anchor", "g", 1, "sender", "key", new_pub.clone(), "issue", "region", "org", 100, 200), &old_key, trusted(100), &mut log)?;
+  if authority_from_grant(&grant_new, next.id.clone(), &next.key, "issue", trusted(150), &mut log).is_none() { return Some(50); }
+  if authority_from_grant(&grant_old, next.id.clone(), &next.key, "issue", trusted(150), &mut log).is_some() { return Some(51); }
+  if authority_from_grant(&grant_new, current.id.clone(), &current.key, "issue", trusted(150), &mut log).is_some() { return Some(52); }
+  if authority_from_grant(&grant_old, current.id.clone(), &current.key, "issue", trusted(150), &mut log).is_none() { return Some(53); }
+  // 同じ連番の引き継ぎを採用済みの起点鍵に重ねても採用しない（巻き戻しの防止）。
+  if adopted(&signed, &next, 150, true, &mut log) { return Some(54); }
+  return Some(0);
+}
+
+fn main() -> Int
+  intent "試験専用のダミー鍵で起点鍵の引き継ぎを検査する"
+  requires none
+  ensures none
+  effects none
+{
+  let a = "11111111111111111111111111111111".as_bytes();
+  let b = "22222222222222222222222222222222".as_bytes();
+  let c = "33333333333333333333333333333333".as_bytes();
+  let mut log = List.new();
+  match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(a)) {
+    Err(_) => { return 90; }
+    Ok(old_key) => {
+      match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(b)) {
+        Err(_) => { return 91; }
+        Ok(new_key) => {
+          match EcdsaP256PrivateKey.from_secret(Secret.from_bytes(c)) {
+            Err(_) => { return 92; }
+            Ok(stranger) => {
+              match exercise(&old_key, &new_key, &stranger, &mut log) {
+                None => { return 1; }
+                Some(code) => { return code; }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
