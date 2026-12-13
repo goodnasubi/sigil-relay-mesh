@@ -913,6 +913,7 @@ fn update_grant_reason(g: &SignedGrant, set: &UpdateSet, anchor: &String, anchor
       None => {}
       Some(prev) => {
         if g.grant.sequence <= prev.grant.sequence { return "stale sequence"; }
+        if context.at < g.grant.not_before && context.at >= prev.grant.not_before && context.at < prev.grant.not_after { return "replacement not yet valid"; }
       }
     }
   }

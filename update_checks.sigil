@@ -174,6 +174,21 @@ fn pure_checks(anchor: &EcdsaP256PrivateKey, other: &EcdsaP256PrivateKey, subjec
   if accept_update(&mut receiver, update_offer(&many, 1), "anchor", &anchor_pub, trusted(150), &mut log) != 16 { return Some(70); }
   if receiver.grants.len() != 80 { return Some(71); }
   if update_pages(&update_set("anchor")) != 1 { return Some(72); }
+
+  // 有効な配布物は、まだ有効にならない新しい連番の配布物では置き換えない（有効になった後に受ければ置き換わる）。
+  let mut fut = update_set("anchor");
+  let mut first = update_bundle("anchor");
+  bundle_add_grant(&mut first, mk(&anchor, &subject_pub, &name, &s1, &"key", 1, 200, &mut log)?);
+  if accept_update(&mut fut, first, "anchor", &anchor_pub, trusted(150), &mut log) != 1 { return Some(80); }
+  let later = issue_grant(grant("anchor", "id", 2, "s1", "key", subject_pub.clone(), "issue", "region", "org", 160, 300), &anchor, trusted(100), &mut log)?;
+  let mut second = update_bundle("anchor");
+  bundle_add_grant(&mut second, later.clone());
+  if accept_update(&mut fut, second, "anchor", &anchor_pub, trusted(150), &mut log) != 0 { return Some(81); }
+  if fut.grants.get(0)?.grant.sequence != 1 { return Some(82); }
+  let mut third = update_bundle("anchor");
+  bundle_add_grant(&mut third, later);
+  if accept_update(&mut fut, third, "anchor", &anchor_pub, trusted(170), &mut log) != 1 { return Some(83); }
+  if fut.grants.get(0)?.grant.sequence != 2 { return Some(84); }
   return Some(0);
 }
 
