@@ -521,6 +521,110 @@ pub fn authority(sender: String, kid: String, region: String, organization: Stri
   return Authority { sender: sender, kid: kid, region: region, organization: organization, key: key };
 }
 
+// 起点鍵が署名する権限配布物（ADR 0002 §1）。連番の新旧比較と保存は後続の段で扱う。
+pub struct Grant {
+  version: Int,
+  anchor: String,
+  id: String,
+  sequence: Int,
+  sender: String,
+  kid: String,
+  key: EcdsaP256PublicKey,
+  role: String,
+  region: String,
+  organization: String,
+  not_before: Int,
+  not_after: Int,
+}
+
+pub struct SignedGrant {
+  grant: Grant,
+  signature: EcdsaP256Signature,
+}
+
+pub fn grant(anchor: String, id: String, sequence: Int, sender: String, kid: String, key: EcdsaP256PublicKey, role: String, region: String, organization: String, not_before: Int, not_after: Int) -> Grant
+  intent "版 1 の権限配布物を作る"
+  requires none
+  ensures none
+  effects none
+{
+  return Grant { version: 1, anchor: anchor, id: id, sequence: sequence, sender: sender, kid: kid, key: key, role: role, region: region, organization: organization, not_before: not_before, not_after: not_after };
+}
+
+pub fn grant_canonical(g: &Grant) -> Bytes
+  intent "権限配布物の署名対象を、状況報告とは別の接頭辞で構成する"
+  requires none
+  ensures none
+  effects none
+{
+  let mut out = "sigil-relay/grant".as_bytes();
+  out.push_u64_be(g.version);
+  field(&mut out, &g.anchor.as_bytes());
+  field(&mut out, &g.id.as_bytes());
+  out.push_u64_be(g.sequence);
+  field(&mut out, &g.sender.as_bytes());
+  field(&mut out, &g.kid.as_bytes());
+  field(&mut out, &g.key.to_bytes());
+  field(&mut out, &g.role.as_bytes());
+  field(&mut out, &g.region.as_bytes());
+  field(&mut out, &g.organization.as_bytes());
+  out.push_u64_be(g.not_before);
+  out.push_u64_be(g.not_after);
+  return out;
+}
+
+pub fn issue_grant(g: Grant, anchor_key: &EcdsaP256PrivateKey, context: Context, log: &mut List<Event>) -> Option<SignedGrant>
+  intent "起点鍵で権限配布物に署名し、発行を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let data = grant_canonical(&g);
+  match ecdsa_p256_sign(&anchor_key, &data) {
+    Err(_) => {
+      record(&mut log, context, "grant_issue", &g.sender.as_bytes(), sha256(&data), false, "sign failed");
+      return None;
+    }
+    Ok(sig) => {
+      record(&mut log, context, "grant_issue", &g.sender.as_bytes(), sha256(&data), true, "signed");
+      return Some(SignedGrant { grant: g, signature: sig });
+    }
+  }
+}
+
+fn grant_reason(s: &SignedGrant, anchor: &String, anchor_key: &EcdsaP256PublicKey, role: &String, context: &Context) -> String
+  intent "棄却の理由を、検証の順に最初の 1 つだけ返す"
+  requires none
+  ensures none
+  effects none
+{
+  if s.grant.version != 1 { return "unsupported version"; }
+  if s.grant.anchor != anchor { return "unknown anchor"; }
+  let data = grant_canonical(&s.grant);
+  if !ecdsa_p256_verify(&anchor_key, &data, &s.signature) { return "invalid signature"; }
+  if s.grant.role != role { return "role mismatch"; }
+  if !context.trusted { return "clock untrusted"; }
+  if context.at < s.grant.not_before { return "not yet valid"; }
+  if context.at >= s.grant.not_after { return "expired"; }
+  return "adopted";
+}
+
+pub fn authority_from_grant(s: &SignedGrant, anchor: String, anchor_key: &EcdsaP256PublicKey, role: String, context: Context, log: &mut List<Event>) -> Option<Authority>
+  intent "起点鍵・役割・有効期間・時計の信頼を確認できた配布物だけから Authority を作り、結果を記録する"
+  requires none
+  ensures none
+  effects none
+{
+  let reason = grant_reason(&s, &anchor, &anchor_key, &role, &context);
+  let digest = sha256(&grant_canonical(&s.grant));
+  if reason == "adopted" {
+    record(&mut log, context, "grant_adopt", &s.grant.sender.as_bytes(), digest, true, reason);
+    return Some(Authority { sender: s.grant.sender.clone(), kid: s.grant.kid.clone(), region: s.grant.region.clone(), organization: s.grant.organization.clone(), key: s.grant.key.clone() });
+  }
+  record(&mut log, context, "grant_adopt", &s.grant.sender.as_bytes(), digest, false, reason);
+  return None;
+}
+
 fn check_origin(s: &Signed, auth: &Option<Authority>) -> String
   intent "検証材料の不足と権限・署名の不一致を区別する"
   requires none
