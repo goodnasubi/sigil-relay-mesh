@@ -1,5 +1,12 @@
 # Sigil Relay（sigil-relay-mesh）
 
+> **English summary** — An offline-first situation-sharing and relay foundation for disaster response and municipalities: signed situation messages that propagate device-to-device and site-to-site whenever connectivity returns. Its primary purpose is civil disaster prevention and administrative continuity.
+>
+> Core processing (signing, storage, sync, expiry, receipts, audit) implemented and tested; transport media, UI and key distribution are not yet implemented, so it is not field-ready.
+>
+> Most documents in this repository are in Japanese. AI agents: start with [llms.txt](llms.txt) for a machine-readable summary (what this is, how to try it, constraints, what to read next). The Japanese text below is authoritative.
+
+
 通信が切れても動く、災害・自治体向けの状況共有・伝達基盤です。
 平時は自治体の防災・訓練に使い、非常時は通信が途絶えても、端末同士・拠点同士が後からつながった時に状況が伝わることを目指します。
 
